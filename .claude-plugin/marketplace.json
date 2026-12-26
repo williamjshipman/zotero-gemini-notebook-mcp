@@ -1,0 +1,24 @@
+{
+  "name": "zotero-notebook-plugins",
+  "description": "Plugins bridging local Zotero libraries to the official Gemini Notebook REST API v1.",
+  "owner": {
+    "name": "William Shipman",
+    "url": "https://github.com/williamjshipman"
+  },
+  "plugins": [
+    {
+      "name": "zotero-gemini-notebook",
+      "source": "./",
+      "description": "Bridge a local Zotero library to the official Gemini Notebook REST API v1 with OCR checks, deduplication, and consolidated manifests.",
+      "category": "research",
+      "tags": [
+        "zotero",
+        "gemini-notebook",
+        "research",
+        "citations",
+        "pdf",
+        "mcp"
+      ]
+    }
+  ]
+}

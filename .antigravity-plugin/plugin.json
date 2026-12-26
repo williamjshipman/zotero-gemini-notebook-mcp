@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "zotero-gemini-notebook",
+  "displayName": "Zotero Notebook Bridge",
+  "version": "0.2.0",
+  "description": "Bridge a local Zotero library to the official Gemini Notebook REST API v1 with OCR checks, deduplication, and consolidated manifests.",
+  "logo": "assets/icon.svg",
+  "suggestedPrompts": [
+    "Run zotero-nb-mcp --doctor to check my Zotero storage path and OAuth setup",
+    "List my Gemini Notebooks and inspect existing sources before uploading",
+    "Batch-upload these local Zotero PDFs with metadata and consolidated notes"
+  ],
+  "author": {
+    "name": "William Shipman",
+    "url": "https://github.com/williamjshipman"
+  },
+  "homepage": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp",
+  "repository": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp",
+  "license": "MIT",
+  "keywords": [
+    "zotero",
+    "notebook",
+    "research",
+    "citations",
+    "pdf",
+    "mcp"
+  ]
+}

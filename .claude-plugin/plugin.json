@@ -1,0 +1,65 @@
+{
+  "name": "zotero-gemini-notebook",
+  "displayName": "Zotero Notebook Bridge",
+  "version": "0.2.0",
+  "description": "Bridge a local Zotero library to the official Gemini Notebook REST API v1 with OCR checks, deduplication, and consolidated manifests.",
+  "icon": "./assets/icon.png",
+  "author": {
+    "name": "William Shipman",
+    "url": "https://github.com/williamjshipman"
+  },
+  "homepage": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp",
+  "repository": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp",
+  "license": "MIT",
+  "keywords": [
+    "zotero",
+    "gemini-notebook",
+    "research",
+    "citations",
+    "pdf",
+    "mcp"
+  ],
+  "userConfig": {
+    "allowed_roots": {
+      "type": "string",
+      "title": "Zotero Allowed Roots",
+      "description": "Absolute Zotero storage/attachment directory paths (colon-separated on Linux/macOS, semicolon-separated on Windows). Leave empty to use ~/.config/zotero-nb-mcp/.env.",
+      "required": false,
+      "default": ""
+    },
+    "gcp_project_id": {
+      "type": "string",
+      "title": "GCP Project ID",
+      "description": "Optional GCP project ID sent in x-goog-user-project (mainly for gcloud ADC). Leave empty to use ~/.config/zotero-nb-mcp/.env.",
+      "required": false,
+      "default": ""
+    },
+    "token_path": {
+      "type": "string",
+      "title": "OAuth Token Path",
+      "description": "Optional custom path to token.json. Leave empty to use ~/.config/zotero-nb-mcp/token.json or ~/.config/zotero-nb-mcp/.env.",
+      "required": false,
+      "default": ""
+    }
+  },
+  "mcpServers": {
+    "zotero-gemini-notebook": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--quiet",
+        "--frozen",
+        "--no-dev",
+        "--project",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "zotero-nb-mcp"
+      ],
+      "env": {
+        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv",
+        "ZOTERO_NB_ALLOWED_ROOTS": "${user_config.allowed_roots}",
+        "ZOTERO_NB_GCP_PROJECT": "${user_config.gcp_project_id}",
+        "ZOTERO_NB_TOKEN_PATH": "${user_config.token_path}"
+      }
+    }
+  }
+}

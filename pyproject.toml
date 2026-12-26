@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "zotero-gemini-notebook-mcp"
+version = "0.2.0"
+description = "Path-based FastMCP 4 wrapper for the official Gemini Notebook REST API v1"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=4.2,<5",
+    "pydantic>=2.10,<3",
+    "pydantic-settings>=2.10,<3",
+    "httpx>=0.28",
+    "google-auth>=2.35",
+    "google-auth-oauthlib>=1.2",
+    "requests>=2.32",
+    "pypdf>=5.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+zotero-nb-mcp = "zotero_nb_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/zotero_nb_mcp"]

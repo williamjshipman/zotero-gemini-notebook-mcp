@@ -1,0 +1,116 @@
+{
+  "manifest_version": "0.4",
+  "name": "zotero-gemini-notebook",
+  "display_name": "Zotero Notebook Bridge",
+  "version": "0.2.0",
+  "description": "Bridge a local Zotero library to the official Gemini Notebook REST API v1 with OCR checks, deduplication, and consolidated manifests.",
+  "long_description": "Path-based FastMCP 4 wrapper for the official Gemini Notebook REST API v1. Upload local Zotero PDFs and attachments (up to 200 MiB) with OCR text-layer checks, SHA-256 and citekey deduplication, consolidated Markdown notes bundles, and CSV bibliography manifests.",
+  "author": {
+    "name": "William Shipman",
+    "url": "https://github.com/williamjshipman"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp"
+  },
+  "homepage": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp",
+  "license": "MIT",
+  "keywords": [
+    "zotero",
+    "gemini-notebook",
+    "research",
+    "citations",
+    "pdf",
+    "mcp"
+  ],
+  "icon": "assets/icon.png",
+  "server": {
+    "type": "uv",
+    "entry_point": "src/zotero_nb_mcp/server.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--quiet",
+        "--frozen",
+        "--no-dev",
+        "--project",
+        "${__dirname}",
+        "zotero-nb-mcp"
+      ],
+      "env": {
+        "ZOTERO_NB_ALLOWED_ROOTS": "${user_config.allowed_roots}",
+        "ZOTERO_NB_GCP_PROJECT": "${user_config.gcp_project_id}",
+        "ZOTERO_NB_TOKEN_PATH": "${user_config.token_path}"
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "list_notebooks",
+      "description": "List all Gemini Notebooks accessible to the authenticated personal account."
+    },
+    {
+      "name": "create_notebook",
+      "description": "Create a new topic-scoped Gemini Notebook."
+    },
+    {
+      "name": "list_notebook_sources",
+      "description": "List existing sources in a Gemini Notebook so agents can diff before uploading."
+    },
+    {
+      "name": "get_source_status",
+      "description": "Check processing status (PROCESSING, ACTIVE, FAILED) for a source."
+    },
+    {
+      "name": "contribute_zotero_document",
+      "description": "Upload one local Zotero document by path (up to 200 MiB) with dedup and OCR check."
+    },
+    {
+      "name": "contribute_zotero_batch",
+      "description": "Ingest a curated batch of local Zotero documents with one consolidated notes source and CSV manifest."
+    },
+    {
+      "name": "publish_ledger_manifest",
+      "description": "Upload a consolidated bibliography CSV and optional notes bundle from the local ledger."
+    },
+    {
+      "name": "upload_url_or_markdown",
+      "description": "Add an open-access PDF/web/YouTube URL, inline Markdown, or local Markdown file via CreateSource."
+    }
+  ],
+  "user_config": {
+    "allowed_roots": {
+      "type": "directory",
+      "title": "Zotero Storage Directory",
+      "description": "Directory allowed for local file uploads (e.g., ~/Zotero/storage). Leave empty to use ~/.config/zotero-nb-mcp/.env.",
+      "default": "${HOME}/Zotero/storage",
+      "required": false
+    },
+    "gcp_project_id": {
+      "type": "string",
+      "title": "GCP Project ID",
+      "description": "Optional GCP project ID sent in x-goog-user-project (mainly for gcloud ADC).",
+      "default": "",
+      "required": false
+    },
+    "token_path": {
+      "type": "string",
+      "title": "OAuth Token Path",
+      "description": "Optional custom path to token.json (defaults to ~/.config/zotero-nb-mcp/token.json).",
+      "default": "",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ],
+    "runtimes": {
+      "python": ">=3.11.0 <4"
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "name": "zotero-gemini-notebook",
+  "version": "0.2.0",
+  "description": "Bridge a local Zotero library to the official Gemini Notebook REST API v1 with OCR checks, deduplication, and consolidated manifests.",
+  "contextFileName": "rules/AGENTS.md",
+  "mcpServers": {
+    "zotero-gemini-notebook": {
+      "command": "uvx",
+      "args": [
+        "--quiet",
+        "--from",
+        "${extensionPath}",
+        "zotero-nb-mcp"
+      ],
+      "cwd": "${extensionPath}"
+    }
+  },
+  "settings": [
+    {
+      "name": "Zotero Allowed Roots",
+      "description": "Absolute Zotero storage/attachment directory paths (colon-separated on Linux/macOS, semicolon-separated on Windows).",
+      "envVar": "ZOTERO_NB_ALLOWED_ROOTS",
+      "sensitive": false
+    },
+    {
+      "name": "GCP Project ID",
+      "description": "Optional GCP project ID sent in x-goog-user-project (mainly for gcloud ADC).",
+      "envVar": "ZOTERO_NB_GCP_PROJECT",
+      "sensitive": false
+    },
+    {
+      "name": "OAuth Token Path",
+      "description": "Optional custom path to token.json (defaults to ~/.config/zotero-nb-mcp/token.json).",
+      "envVar": "ZOTERO_NB_TOKEN_PATH",
+      "sensitive": false
+    }
+  ]
+}

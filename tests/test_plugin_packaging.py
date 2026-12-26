@@ -1,0 +1,444 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import stat
+import struct
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+import jsonschema
+import pytest
+import yaml
+from fastmcp import Client
+
+from zotero_nb_mcp import server
+from zotero_nb_mcp.config import Settings
+from zotero_nb_mcp.doctor import discover_zotero_roots, run_doctor
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+ANTIGRAVITY_PLUGIN_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": ["name"],
+    "additionalProperties": False,
+    "properties": {
+        "$schema": {"type": "string"},
+        "name": {"type": "string", "pattern": r"^[a-z0-9]+(-[a-z0-9]+)*$"},
+        "displayName": {"type": "string"},
+        "description": {"type": "string"},
+        "version": {"type": "string"},
+        "disabled": {"type": "boolean", "default": False},
+        "logo": {"type": "string"},
+        "suggestedPrompts": {
+            "type": "array",
+            "items": {"type": "string", "pattern": r"\S"},
+            "maxItems": 3,
+        },
+        "skills": {
+            "oneOf": [
+                {"type": "string", "pattern": r"\S"},
+                {"type": "array", "items": {"type": "string", "pattern": r"\S"}},
+            ]
+        },
+        "author": {
+            "anyOf": [
+                {"type": "string"},
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "name": {"type": "string"},
+                        "email": {"type": "string"},
+                        "url": {"type": "string"},
+                    },
+                },
+            ]
+        },
+        "homepage": {"type": "string"},
+        "repository": {"type": "string"},
+        "license": {"type": "string"},
+        "keywords": {"type": "array", "items": {"type": "string"}},
+        "extensions": {
+            "type": "object",
+            "additionalProperties": {"type": "object"},
+        },
+    },
+}
+
+CLAUDE_RESERVED_NAMES = {
+    "claude",
+    "anthropic",
+    "anthropics",
+    "claude-code",
+    "claude-mods",
+    "claude-code-marketplace",
+    "claude-code-plugins",
+    "claude-plugins-official",
+    "anthropic-marketplace",
+    "anthropic-plugins",
+    "agent-skills",
+    "anthropic-agent-skills",
+    "inline",
+    "builtin",
+    "skills-dir",
+    "synced",
+}
+
+
+def _load_json(rel_path: str) -> dict:
+    return json.loads((REPO_ROOT / rel_path).read_text(encoding="utf-8"))
+
+
+def _load_script(name: str, rel_path: str):
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _check_relative_file_exists(rel: str) -> None:
+    assert rel.startswith("./"), f"Expected ./ relative path, got {rel!r}"
+    target = (REPO_ROOT / rel).resolve()
+    assert target.is_relative_to(REPO_ROOT.resolve())
+    assert target.exists(), f"Referenced path missing: {rel}"
+
+
+def test_agent_plugins_1_0_0_manifests() -> None:
+    plugin = _load_json("plugin.json")
+    mcp = _load_json("mcp.json")
+
+    allowed_plugin_keys = {
+        "$schema",
+        "name",
+        "version",
+        "description",
+        "author",
+        "homepage",
+        "repository",
+        "license",
+        "keywords",
+        "extensions",
+    }
+    assert set(plugin.keys()).issubset(allowed_plugin_keys)
+    assert plugin["$schema"] == "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+    assert re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", plugin["name"])
+    assert "--" not in plugin["name"] and ".." not in plugin["name"]
+    assert set(plugin["author"].keys()).issubset({"name", "email", "url"})
+
+    openai_ext = plugin["extensions"]["com.openai"]
+    _check_relative_file_exists(openai_ext["onboardingSkill"])
+    _check_relative_file_exists(openai_ext["interface"]["composerIcon"])
+    _check_relative_file_exists(openai_ext["interface"]["logo"])
+
+    assert set(mcp.keys()) == {"$schema", "mcpServers"}
+    assert mcp["$schema"] == "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+    server_cfg = mcp["mcpServers"]["zotero-gemini-notebook"]
+    assert set(server_cfg.keys()).issubset({"type", "command", "args", "env", "cwd"})
+    assert server_cfg["type"] == "stdio"
+    assert "PLUGIN_ROOT" not in server_cfg.get("env", {})
+    assert "PLUGIN_DATA" not in server_cfg.get("env", {})
+
+
+def test_antigravity_manifest_and_rules() -> None:
+    plugin = _load_json(".antigravity-plugin/plugin.json")
+    jsonschema.validate(instance=plugin, schema=ANTIGRAVITY_PLUGIN_SCHEMA)
+    assert (REPO_ROOT / plugin["logo"]).is_file()
+    assert len(plugin["suggestedPrompts"]) == 3
+
+    mcp_cfg = _load_json("mcp_config.json")
+    srv = mcp_cfg["mcpServers"]["zotero-gemini-notebook"]
+    assert srv["command"] == "uv"
+    assert "${PLUGIN_ROOT}" in srv["args"]
+    assert srv["env"]["UV_PROJECT_ENVIRONMENT"] == "${PLUGIN_DATA}/venv"
+    assert (REPO_ROOT / "rules" / "AGENTS.md").is_file()
+
+
+def test_claude_code_plugin_and_marketplace() -> None:
+    plugin = _load_json(".claude-plugin/plugin.json")
+    marketplace = _load_json(".claude-plugin/marketplace.json")
+
+    assert not (REPO_ROOT / ".mcp.json").exists()
+    assert re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", plugin["name"])
+    assert plugin["name"] not in CLAUDE_RESERVED_NAMES
+    assert not plugin["name"].startswith(("claude-", "anthropic-", "anthropics-", "cc-plugin-"))
+    _check_relative_file_exists(plugin["icon"])
+
+    allowed_uc_keys = {
+        "type",
+        "title",
+        "description",
+        "required",
+        "default",
+        "options",
+        "multiple",
+        "sensitive",
+        "min",
+        "max",
+    }
+    user_config = plugin["userConfig"]
+    for key, cfg in user_config.items():
+        assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+        assert set(cfg.keys()).issubset(allowed_uc_keys)
+        assert cfg["type"] in {"string", "number", "boolean", "directory", "file"}
+
+    raw_text = json.dumps(plugin["mcpServers"])
+    for ref in re.findall(r"\$\{user_config\.([A-Za-z0-9_]+)\}", raw_text):
+        assert ref in user_config
+
+    assert marketplace["name"] not in CLAUDE_RESERVED_NAMES
+    assert marketplace["owner"]["name"]
+    entry = marketplace["plugins"][0]
+    assert entry["name"] == plugin["name"]
+    assert entry["source"] == "./"
+    assert "version" not in entry  # plugin.json is sole version authority
+
+
+def test_codex_cursor_and_gemini_cli_manifests() -> None:
+    codex_mp = _load_json(".agents/plugins/marketplace.json")
+    assert codex_mp["name"] == "zotero-notebook-plugins"
+    entry = codex_mp["plugins"][0]
+    assert entry["source"] == {"source": "local", "path": "./"}
+    assert entry["policy"]["installation"] == "AVAILABLE"
+
+    cursor = _load_json(".cursor-plugin/plugin.json")
+    assert cursor["name"] == "zotero-gemini-notebook"
+    assert (REPO_ROOT / cursor["logo"]).is_file()
+    _check_relative_file_exists(cursor["skills"])
+    cursor_srv = cursor["mcpServers"]["zotero-gemini-notebook"]
+    assert cursor_srv["command"] == "uvx"
+    assert "${CURSOR_PLUGIN_ROOT}" in cursor_srv["args"]
+
+    gemini = _load_json("gemini-extension.json")
+    assert gemini["name"] == "zotero-gemini-notebook"
+    assert (REPO_ROOT / gemini["contextFileName"]).is_file()
+    gem_srv = gemini["mcpServers"]["zotero-gemini-notebook"]
+    assert gem_srv["command"] == "uvx"
+    assert "${extensionPath}" in gem_srv["args"]
+    env_vars = {s["envVar"] for s in gemini["settings"]}
+    assert env_vars == {
+        "ZOTERO_NB_ALLOWED_ROOTS",
+        "ZOTERO_NB_GCP_PROJECT",
+        "ZOTERO_NB_TOKEN_PATH",
+    }
+
+
+@pytest.mark.asyncio
+async def test_mcpb_manifest_matches_server_tools() -> None:
+    manifest = _load_json("manifest.json")
+    assert manifest["manifest_version"] == "0.4"
+    assert manifest["server"]["type"] == "uv"
+    assert (REPO_ROOT / manifest["server"]["entry_point"]).is_file()
+    assert (REPO_ROOT / manifest["icon"]).is_file()
+
+    declared_tools = {t["name"] for t in manifest["tools"]}
+    async with Client(server.mcp) as client:
+        live_tools = {t.name for t in await client.list_tools()}
+    assert declared_tools == live_tools
+    assert len(declared_tools) == 8
+
+
+def test_skills_frontmatter_and_icons() -> None:
+    skill_dirs = sorted((REPO_ROOT / "skills").iterdir())
+    assert [d.name for d in skill_dirs] == ["zotero-notebook-setup", "zotero-notebook-sync"]
+
+    for skill_dir in skill_dirs:
+        skill_md = skill_dir / "SKILL.md"
+        text = skill_md.read_text(encoding="utf-8")
+        assert text.startswith("---\n")
+        _, frontmatter, body = text.split("---", 2)
+        meta = yaml.safe_load(frontmatter)
+        assert meta["name"] == skill_dir.name
+        assert re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", meta["name"])
+        assert isinstance(meta["description"], str) and 1 <= len(meta["description"]) <= 1024
+        assert body.strip()
+
+    png_bytes = (REPO_ROOT / "assets" / "icon.png").read_bytes()
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+    width, height = struct.unpack(">II", png_bytes[16:24])
+    assert (width, height) == (512, 512)
+
+    svg_text = (REPO_ROOT / "assets" / "icon.svg").read_text(encoding="utf-8")
+    assert "<script" not in svg_text.lower()
+    root = ET.fromstring(svg_text)
+    assert root.tag.endswith("svg")
+
+
+def test_build_mcpb_archive_contents(tmp_path: Path) -> None:
+    mod = _load_script("build_mcpb", "scripts/build_mcpb.py")
+    out = tmp_path / "bundle.mcpb"
+    built = mod.build_mcpb(REPO_ROOT, out)
+    assert built == out.resolve()
+    assert built.is_file()
+
+    with zipfile.ZipFile(built, "r") as zf:
+        names = set(zf.namelist())
+        assert {
+            "manifest.json",
+            "pyproject.toml",
+            "uv.lock",
+            "README.md",
+            "LICENSE",
+            "assets/icon.png",
+            "src/zotero_nb_mcp/server.py",
+            "src/zotero_nb_mcp/doctor.py",
+        }.issubset(names)
+        assert not any(
+            ".venv" in n or "__pycache__" in n or "token.json" in n or "client_secret" in n or n.endswith(".env")
+            for n in names
+        )
+
+
+def test_install_plugin_dry_run_and_backups(tmp_path: Path) -> None:
+    mod = _load_script("install_plugin", "scripts/install_plugin.py")
+    fake_home = tmp_path / "home"
+    zotero_storage = fake_home / "Zotero" / "storage"
+    zotero_storage.mkdir(parents=True)
+
+    # Pre-populate existing Claude Desktop config and Codex marketplace to verify preservation + .bak
+    claude_cfg = mod._claude_desktop_config_path(fake_home)
+    claude_cfg.parent.mkdir(parents=True, exist_ok=True)
+    original_claude = {"mcpServers": {"other-server": {"command": "echo", "args": ["hi"]}}, "theme": "dark"}
+    claude_cfg.write_text(json.dumps(original_claude), encoding="utf-8")
+
+    codex_mp = fake_home / ".agents" / "plugins" / "marketplace.json"
+    codex_mp.parent.mkdir(parents=True, exist_ok=True)
+    original_mp = {"name": "my-mp", "plugins": [{"name": "existing-plugin", "source": "./existing"}]}
+    codex_mp.write_text(json.dumps(original_mp), encoding="utf-8")
+
+    env_file = fake_home / ".config" / "zotero-nb-mcp" / ".env"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text("ZOTERO_NB_LEDGER_DB=/custom/ledger.db\n", encoding="utf-8")
+
+    # Dry run must not write or back up anything
+    mod.install_targets(fake_home.parent, fake_home, ["all"], dry_run=True)
+    assert not (fake_home / ".gemini" / "config" / "plugins" / "zotero-gemini-notebook").exists()
+    assert not claude_cfg.with_name(claude_cfg.name + ".bak").exists()
+    assert not codex_mp.with_name(codex_mp.name + ".bak").exists()
+    assert not env_file.with_name(".env.bak").exists()
+
+    # Real install using REPO_ROOT
+    mod.install_targets(REPO_ROOT, fake_home, ["all"], gcp_project="demo-proj", dry_run=False)
+
+    # Plugin copies exist and exclude .git/.venv/secrets
+    for copied in [
+        fake_home / ".gemini" / "config" / "plugins" / "zotero-gemini-notebook",
+        fake_home / ".cursor" / "plugins" / "local" / "zotero-gemini-notebook",
+        fake_home / ".codex" / "plugins" / "zotero-gemini-notebook",
+        fake_home / ".gemini" / "extensions" / "zotero-gemini-notebook",
+    ]:
+        assert (copied / "plugin.json").is_file()
+        assert not (copied / ".git").exists()
+        assert not (copied / ".venv").exists()
+        assert not (copied / "tests").exists()
+
+    # Backups created and existing entries preserved
+    assert json.loads(claude_cfg.with_name(claude_cfg.name + ".bak").read_text()) == original_claude
+    updated_claude = json.loads(claude_cfg.read_text())
+    assert updated_claude["theme"] == "dark"
+    assert "other-server" in updated_claude["mcpServers"]
+    assert "zotero-gemini-notebook" in updated_claude["mcpServers"]
+
+    assert json.loads(codex_mp.with_name(codex_mp.name + ".bak").read_text()) == original_mp
+    updated_mp = json.loads(codex_mp.read_text())
+    mp_names = {p["name"] for p in updated_mp["plugins"]}
+    assert mp_names == {"existing-plugin", "zotero-gemini-notebook"}
+
+    # Env file backed up to .env.bak, existing key preserved, mode 0600 on POSIX
+    assert env_file.with_name(".env.bak").is_file()
+    env_text = env_file.read_text(encoding="utf-8")
+    assert "ZOTERO_NB_LEDGER_DB=/custom/ledger.db" in env_text
+    assert f"ZOTERO_NB_ALLOWED_ROOTS={zotero_storage.resolve()}" in env_text
+    assert "ZOTERO_NB_GCP_PROJECT=demo-proj" in env_text
+    if os.name == "posix":
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_doctor_discovery_and_no_secret_leak(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    default_storage = fake_home / "Zotero" / "storage"
+    default_storage.mkdir(parents=True)
+
+    custom_data = tmp_path / "custom_data"
+    (custom_data / "storage").mkdir(parents=True)
+    linked_dir = tmp_path / "linked_pdfs"
+    linked_dir.mkdir(parents=True)
+
+    profile_dir = fake_home / ".zotero" / "zotero" / "abcd1234.default"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "prefs.js").write_text(
+        f'user_pref("extensions.zotero.dataDir", "{custom_data.as_posix()}");\n'
+        f'user_pref("extensions.zotero.baseAttachmentPath", "{linked_dir.as_posix()}");\n',
+        encoding="utf-8",
+    )
+
+    discovered = discover_zotero_roots(home=fake_home)
+    assert set(discovered) == {
+        default_storage.resolve(),
+        (custom_data / "storage").resolve(),
+        linked_dir.resolve(),
+    }
+
+    secret_path = tmp_path / "client_secret.json"
+    token_path = tmp_path / "token.json"
+    secret_path.write_text('{"client_secret": "SUPER_SECRET_VALUE"}', encoding="utf-8")
+    token_path.write_text('{"refresh_token": "SUPER_TOKEN_VALUE"}', encoding="utf-8")
+
+    settings = Settings(
+        _env_file=None,
+        token_path=token_path,
+        client_secret_path=secret_path,
+        gcp_project_id="my-proj",
+        ledger_db_path=tmp_path / "ledger.db",
+    )
+    report = run_doctor(settings, home=fake_home)
+    rendered = json.dumps(report)
+    assert "SUPER_SECRET_VALUE" not in rendered
+    assert "SUPER_TOKEN_VALUE" not in rendered
+    assert report["token_exists"] is True
+    assert report["client_secret_exists"] is True
+    assert report["ready_for_smoke_test"] is True
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "zotero_nb_mcp.server", "--doctor", "--json"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cli_report = json.loads(proc.stdout)
+    assert "discovered_zotero_roots" in cli_report
+    assert "ready_for_smoke_test" in cli_report
+
+
+def test_settings_env_file_and_ignore_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / "user.env"
+    root_dir = tmp_path / "zotero_storage"
+    root_dir.mkdir()
+    env_file.write_text(
+        f"ZOTERO_NB_ALLOWED_ROOTS={root_dir}\nZOTERO_NB_GCP_PROJECT=from-env-file\n",
+        encoding="utf-8",
+    )
+
+    # Empty injected env vars must NOT clobber values from env_file
+    monkeypatch.setenv("ZOTERO_NB_ALLOWED_ROOTS", "")
+    monkeypatch.setenv("ZOTERO_NB_GCP_PROJECT", "")
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    s1 = Settings(_env_file=env_file)
+    assert s1.allowed_roots == (root_dir.resolve(),)
+    assert s1.gcp_project_id == "from-env-file"
+
+    # Non-empty process env overrides env_file
+    monkeypatch.setenv("ZOTERO_NB_GCP_PROJECT", "from-process-env")
+    s2 = Settings(_env_file=env_file)
+    assert s2.gcp_project_id == "from-process-env"

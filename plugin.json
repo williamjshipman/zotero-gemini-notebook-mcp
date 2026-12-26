@@ -1,0 +1,46 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "zotero-gemini-notebook",
+  "version": "0.2.0",
+  "description": "Bridge a local Zotero library to the official Gemini Notebook REST API v1 with OCR checks, deduplication, and consolidated manifests.",
+  "author": {
+    "name": "William Shipman",
+    "url": "https://github.com/williamjshipman"
+  },
+  "homepage": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp",
+  "repository": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp",
+  "license": "MIT",
+  "keywords": [
+    "zotero",
+    "gemini-notebook",
+    "research",
+    "citations",
+    "pdf",
+    "mcp"
+  ],
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/zotero-notebook-setup/SKILL.md",
+      "interface": {
+        "displayName": "Zotero Notebook Bridge",
+        "shortDescription": "Sync local Zotero papers and annotations to Gemini Notebook.",
+        "longDescription": "Path-based MCP server and skills that upload local Zotero PDFs (up to 200 MiB) to the official Gemini Notebook REST API v1 with OCR text-layer checks, SHA-256 and citekey deduplication, consolidated Markdown notes bundles, and CSV bibliography manifests.",
+        "developerName": "William Shipman",
+        "category": "Research",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "websiteURL": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp",
+        "defaultPrompt": [
+          "Check my Zotero Notebook Bridge setup with --doctor and guide me through auth.",
+          "List my Gemini Notebooks and diff the sources against my local Zotero papers.",
+          "Batch-upload these Zotero PDFs with metadata, highlights, and a CSV manifest."
+        ],
+        "brandColor": "#1E5AA8",
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png"
+      }
+    }
+  }
+}

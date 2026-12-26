@@ -1,0 +1,34 @@
+{
+  "name": "zotero-gemini-notebook",
+  "displayName": "Zotero Notebook Bridge",
+  "version": "0.2.0",
+  "description": "Bridge a local Zotero library to the official Gemini Notebook REST API v1 with OCR checks, deduplication, and consolidated manifests.",
+  "author": {
+    "name": "William Shipman",
+    "url": "https://github.com/williamjshipman"
+  },
+  "homepage": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp",
+  "repository": "https://github.com/williamjshipman/zotero-gemini-notebook-mcp",
+  "license": "MIT",
+  "keywords": [
+    "zotero",
+    "gemini-notebook",
+    "research",
+    "citations",
+    "pdf",
+    "mcp"
+  ],
+  "logo": "assets/icon.png",
+  "skills": "./skills/",
+  "mcpServers": {
+    "zotero-gemini-notebook": {
+      "command": "uvx",
+      "args": [
+        "--quiet",
+        "--from",
+        "${CURSOR_PLUGIN_ROOT}",
+        "zotero-nb-mcp"
+      ]
+    }
+  }
+}

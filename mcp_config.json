@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "zotero-gemini-notebook": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--quiet",
+        "--frozen",
+        "--no-dev",
+        "--project",
+        "${PLUGIN_ROOT}",
+        "zotero-nb-mcp"
+      ],
+      "cwd": "${PLUGIN_ROOT}",
+      "env": {
+        "UV_PROJECT_ENVIRONMENT": "${PLUGIN_DATA}/venv"
+      }
+    }
+  }
+}
