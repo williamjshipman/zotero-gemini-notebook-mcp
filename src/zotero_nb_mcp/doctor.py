@@ -32,7 +32,7 @@ def discover_zotero_roots(
         appdata
         if appdata is not None
         else Path(os.environ["APPDATA"])
-        if os.environ.get("APPDATA")
+        if home is None and os.environ.get("APPDATA")
         else base_home / "AppData" / "Roaming"
     )
 
@@ -81,7 +81,11 @@ def run_doctor(
 ) -> dict[str, Any]:
     """Collect secret-free local environment and configuration diagnostics."""
     base_home = (home or Path.home()).expanduser()
-    user_env = (base_home / ".config" / "zotero-nb-mcp" / ".env") if home else USER_ENV_FILE.expanduser()
+    user_env = (
+        (base_home / ".config" / "zotero-nb-mcp" / ".env")
+        if home
+        else USER_ENV_FILE.expanduser()
+    )
     user_env_exists = user_env.is_file()
 
     discovered = discover_zotero_roots(home=home, appdata=appdata)
@@ -113,12 +117,14 @@ def run_doctor(
             next_steps.append(
                 "Configure OAuth via either:\n"
                 "  (a) Desktop OAuth: set ZOTERO_NB_CLIENT_SECRET to client_secret.json and run `zotero-nb-mcp --auth`, OR\n"
-                '  (b) gcloud ADC: run `gcloud services enable notebook.googleapis.com && '
+                "  (b) gcloud ADC: run `gcloud services enable notebook.googleapis.com && "
                 'gcloud auth application-default login --scopes="https://www.googleapis.com/auth/notebook"`'
                 " and set ZOTERO_NB_GCP_PROJECT."
             )
     if not next_steps:
-        next_steps.append("Run `zotero-nb-mcp --smoke-test` to verify live Gemini Notebook API access.")
+        next_steps.append(
+            "Run `zotero-nb-mcp --smoke-test` to verify live Gemini Notebook API access."
+        )
 
     return {
         "platform": platform.platform(),
@@ -129,7 +135,9 @@ def run_doctor(
         "discovered_zotero_roots": [str(p) for p in discovered],
         "token_path": str(settings.token_path),
         "token_exists": token_exists,
-        "client_secret_path": str(settings.client_secret_path) if settings.client_secret_path else None,
+        "client_secret_path": str(settings.client_secret_path)
+        if settings.client_secret_path
+        else None,
         "client_secret_exists": client_secret_exists,
         "gcp_project_id": settings.gcp_project_id,
         "ledger_db_path": str(settings.ledger_db_path),
