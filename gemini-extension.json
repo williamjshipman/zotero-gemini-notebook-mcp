@@ -5,10 +5,13 @@
   "contextFileName": "rules/AGENTS.md",
   "mcpServers": {
     "zotero-gemini-notebook": {
-      "command": "uvx",
+      "command": "uv",
       "args": [
+        "run",
         "--quiet",
-        "--from",
+        "--frozen",
+        "--no-dev",
+        "--project",
         "${extensionPath}",
         "zotero-nb-mcp"
       ],

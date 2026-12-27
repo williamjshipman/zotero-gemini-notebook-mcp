@@ -23,7 +23,7 @@ local file paths. Never read binary PDFs into context to upload them.
    - Call `list_notebook_sources(notebook_name="notebooks/...", force_refresh=True)` so you know what is already present and avoid unnecessary uploads.
 
 3. **Choose the right ingestion tool**
-   - **2 or more local files:** prefer `contribute_zotero_batch`. It runs per-item OCR checks, deduplicates via local SQLite SHA-256 + citekey + remote source list, rate-limits resumable uploads, and consolidates all notes into **one** Markdown source and all metadata into **one** CSV manifest (preserving notebook source slots).
+   - **2 or more local files:** prefer `contribute_zotero_batch`. It runs SHA-256 + remote deduplication (skipping `FAILED` sources), OCR checks on new PDFs, rate-limited resumable uploads, and consolidates this batch's notes into **one** Markdown source plus **one** full-ledger CSV manifest snapshot per batch (preserving notebook source slots). Pass `publish_csv_manifest=false` across multiple sub-batches and call `publish_ledger_manifest` once at the end to avoid cumulative CSV snapshots piling up.
    - **1 local file:** call `contribute_zotero_document` (optionally with `wait_for_active=true` if the user wants immediate confirmation, or `upload_notes_separately=true` only when requested).
    - **Web/arXiv/YouTube URL or Markdown notes:** call `upload_url_or_markdown` with `source={"kind": "url" | "inline_markdown" | "local_markdown", ...}`.
 

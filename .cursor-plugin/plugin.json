@@ -22,13 +22,17 @@
   "skills": "./skills/",
   "mcpServers": {
     "zotero-gemini-notebook": {
-      "command": "uvx",
+      "command": "uv",
       "args": [
+        "run",
         "--quiet",
-        "--from",
+        "--frozen",
+        "--no-dev",
+        "--project",
         "${CURSOR_PLUGIN_ROOT}",
         "zotero-nb-mcp"
-      ]
+      ],
+      "cwd": "${CURSOR_PLUGIN_ROOT}"
     }
   }
 }

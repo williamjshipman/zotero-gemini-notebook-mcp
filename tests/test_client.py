@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 
 import httpx
 import pytest
 
-from zotero_nb_mcp.client import GeminiNotebookClient
-from zotero_nb_mcp.config import CHUNK_GRANULARITY
+from zotero_nb_mcp.auth import AuthError, TokenManager, _write_secure_token
+from zotero_nb_mcp.client import GeminiNotebookClient, MAX_RETRY_DELAY_S, NotebookAPIError
+from zotero_nb_mcp.config import CHUNK_GRANULARITY, Settings
 
 from conftest import FakeTokenManager
 
@@ -15,7 +18,7 @@ def _has_header(headers: httpx.Headers, name: str) -> bool:
     return name.lower() in {k.lower() for k in headers.keys()}
 
 
-def test_429_retry_info_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_429_retry_info_backoff_and_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     sleeps: list[float] = []
     monkeypatch.setattr("zotero_nb_mcp.client.time.sleep", sleeps.append)
 
@@ -41,6 +44,8 @@ def test_429_retry_info_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
                     }
                 },
             )
+        if attempts == 2:
+            return httpx.Response(429, headers={"Retry-After": "999"}, text="slow down")
         return httpx.Response(
             200,
             json={"notebooks": [{"name": "notebooks/nb1", "displayName": "Research"}]},
@@ -50,8 +55,8 @@ def test_429_retry_info_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     client._http = httpx.Client(transport=httpx.MockTransport(handler))
 
     nbs = client.list_notebooks()
-    assert attempts == 2
-    assert sleeps == [2.5]
+    assert attempts == 3
+    assert sleeps == [2.5, MAX_RETRY_DELAY_S]
     assert len(nbs) == 1
     assert nbs[0].name == "notebooks/nb1"
     assert nbs[0].display_name == "Research"
@@ -78,7 +83,7 @@ def test_429_retry_after_header(monkeypatch: pytest.MonkeyPatch) -> None:
     assert sleeps == [4.0]
 
 
-def test_401_triggers_single_force_refresh() -> None:
+def test_401_triggers_single_force_refresh_without_extra_header_call() -> None:
     auth = FakeTokenManager()
     seen_auth: list[str | None] = []
 
@@ -94,10 +99,50 @@ def test_401_triggers_single_force_refresh() -> None:
     assert client.list_notebooks() == []
     assert seen_auth == ["Bearer test-token", "Bearer refreshed-token-1"]
     assert auth.refresh_count == 1
-    assert auth.calls == [False, True, False]
+    # Refreshed headers are reused directly without an extra get_headers(force_refresh=False).
+    assert auth.calls == [False, True]
 
 
-@pytest.mark.parametrize("failure_mode", ["http_503", "connect_error"])
+def test_non_idempotent_post_does_not_retry_read_timeout_or_500() -> None:
+    for mode in ("read_timeout", "http_500"):
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if mode == "read_timeout":
+                raise httpx.ReadTimeout("timed out after send", request=request)
+            return httpx.Response(500, json={"error": {"message": "boom"}})
+
+        client = GeminiNotebookClient(FakeTokenManager())
+        client._http = httpx.Client(transport=httpx.MockTransport(handler))
+        with pytest.raises(NotebookAPIError):
+            client.create_notebook("Test")
+        assert calls == 1
+
+
+def test_create_requests_use_camel_case() -> None:
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"name": "notebooks/nb1/sources/s1", "displayName": "x", "state": "ACTIVE"},
+        )
+
+    client = GeminiNotebookClient(FakeTokenManager())
+    client._http = httpx.Client(transport=httpx.MockTransport(handler))
+    client.create_notebook("NB")
+    client.create_text_source("notebooks/nb1", "Doc", "hello")
+    client.create_web_source("notebooks/nb1", "https://example.com", "Web")
+
+    assert "displayName" in bodies[0] and "display_name" not in bodies[0]
+    assert "textContent" in bodies[1] and "mimeType" in bodies[1]
+    assert "webContent" in bodies[2] and "displayName" in bodies[2]
+
+
+@pytest.mark.parametrize("failure_mode", ["http_503", "http_429", "http_408", "connect_error"])
 def test_resumable_upload_no_auth_header_and_query_recovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -152,6 +197,10 @@ def test_resumable_upload_no_auth_header_and_query_recovery(
             injected_failure = True
             if failure_mode == "http_503":
                 return httpx.Response(503, text="backend unavailable")
+            if failure_mode == "http_429":
+                return httpx.Response(429, headers={"Retry-After": "1"}, text="rate limited")
+            if failure_mode == "http_408":
+                return httpx.Response(408, text="timeout")
             raise httpx.ConnectError("connection reset", request=request)
 
         received.extend(request.content)
@@ -184,10 +233,329 @@ def test_resumable_upload_no_auth_header_and_query_recovery(
     assert src.name == "notebooks/nb1/sources/uploaded-1"
     assert bytes(received) == data
     assert injected_failure is True
-    assert sleeps == [2]
-
+    assert sleeps == ([1.0] if failure_mode == "http_429" else [2])
     cmds = [e[1] for e in events]
     assert cmds == ["start", "upload", "upload", "query", "upload", "upload, finalize"]
-    # Start has auth; every subsequent request to upload_url must not
     assert events[0][4] is True
     assert all(e[4] is False for e in events[1:])
+
+
+def test_resumable_upload_query_retries_and_cancelled_and_empty_final(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("zotero_nb_mcp.client.time.sleep", lambda _: None)
+    payload_file = tmp_path / "doc.pdf"
+    payload_file.write_bytes(b"a" * 1024)
+    upload_url = "https://upload.example.test/s"
+
+    # 1. Query raises ConnectError once, then recovers with empty-body final found via list_sources
+    step = 0
+
+    def handler_empty_final(request: httpx.Request) -> httpx.Response:
+        nonlocal step
+        step += 1
+        cmd = request.headers.get("X-Goog-Upload-Command")
+        if cmd == "start":
+            return httpx.Response(200, headers={"X-Goog-Upload-URL": upload_url})
+        if cmd == "upload, finalize":
+            raise httpx.ConnectError("drop", request=request)
+        if cmd == "query":
+            if step == 3:
+                raise httpx.ConnectError("query drop", request=request)
+            return httpx.Response(200, headers={"X-Goog-Upload-Status": "final"})
+        # list_sources lookup fallback
+        return httpx.Response(
+            200,
+            json={
+                "sources": [
+                    {
+                        "name": "notebooks/nb1/sources/found-1",
+                        "displayName": "doc.pdf",
+                        "state": "PROCESSING",
+                    }
+                ]
+            },
+        )
+
+    c1 = GeminiNotebookClient(FakeTokenManager())
+    c1._http = httpx.Client(transport=httpx.MockTransport(handler_empty_final))
+    src = c1.upload_file_resumable("notebooks/nb1", payload_file, "application/pdf", "doc.pdf", 1024)
+    assert src.name == "notebooks/nb1/sources/found-1"
+
+    # 2. Cancelled session raises NotebookAPIError immediately
+    def handler_cancelled(request: httpx.Request) -> httpx.Response:
+        cmd = request.headers.get("X-Goog-Upload-Command")
+        if cmd == "start":
+            return httpx.Response(200, headers={"X-Goog-Upload-URL": upload_url})
+        if cmd == "upload, finalize":
+            return httpx.Response(503, text="err")
+        return httpx.Response(200, headers={"X-Goog-Upload-Status": "cancelled"})
+
+    c2 = GeminiNotebookClient(FakeTokenManager())
+    c2._http = httpx.Client(transport=httpx.MockTransport(handler_cancelled))
+    with pytest.raises(NotebookAPIError, match="cancelled"):
+        c2.upload_file_resumable("notebooks/nb1", payload_file, "application/pdf", "doc.pdf", 1024)
+
+    # 3. File grows after stat(): read must be capped to declared file_size
+    sent_lengths: list[int] = []
+
+    def handler_capped(request: httpx.Request) -> httpx.Response:
+        cmd = request.headers.get("X-Goog-Upload-Command")
+        if cmd == "start":
+            return httpx.Response(200, headers={"X-Goog-Upload-URL": upload_url})
+        sent_lengths.append(len(request.content))
+        return httpx.Response(
+            200,
+            headers={"X-Goog-Upload-Status": "final"},
+            json={"name": "notebooks/nb1/sources/s2", "state": "PROCESSING"},
+        )
+
+    payload_file.write_bytes(b"x" * 4096)  # larger than declared 1024
+    c3 = GeminiNotebookClient(FakeTokenManager())
+    c3._http = httpx.Client(transport=httpx.MockTransport(handler_capped))
+    c3.upload_file_resumable("notebooks/nb1", payload_file, "application/pdf", "doc.pdf", 1024)
+    assert sent_lengths == [1024]
+
+
+def test_token_manager_reloads_external_token_and_scopes_gcp_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing_parent = tmp_path / "existing_dir"
+    existing_parent.mkdir(mode=0o755)
+    before_mode = existing_parent.stat().st_mode if os.name == "posix" else None
+
+    token_path = existing_parent / "token.json"
+    _write_secure_token(token_path, json.dumps({"token": "t1", "refresh_token": "r1", "client_id": "c", "client_secret": "s", "token_uri": "https://oauth2.googleapis.com/token"}))
+    if os.name == "posix" and before_mode is not None:
+        assert existing_parent.stat().st_mode == before_mode
+
+    # Ambient GOOGLE_CLOUD_PROJECT must NOT leak onto personal OAuth tokens
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "ambient-work-project")
+    settings = Settings(
+        _env_file=None,
+        token_path=token_path,
+        ledger_db_path=tmp_path / "ledger.db",
+    )
+    assert settings.gcp_project_id is None
+
+    tm = TokenManager(settings)
+    # Use a simple valid fake credential loader to avoid network expiry checks
+    class _Cred:
+        def __init__(self, tok: str) -> None:
+            self.token = tok
+            self.valid = True
+        def refresh(self, req: object) -> None:
+            pass
+        def to_json(self) -> str:
+            return json.dumps({"token": self.token})
+
+    monkeypatch.setattr(
+        "zotero_nb_mcp.auth.Credentials.from_authorized_user_file",
+        lambda path, scopes: _Cred(json.loads(Path(path).read_text())["token"]),
+    )
+    h1 = tm.get_headers()
+    assert h1 == {"Authorization": "Bearer t1"}
+    assert "x-goog-user-project" not in h1
+
+    # Simulate external --auth updating token.json while server runs
+    token_path.write_text(json.dumps({"token": "t2"}), encoding="utf-8")
+    h2 = tm.get_headers()
+    assert h2 == {"Authorization": "Bearer t2"}
+
+
+def test_token_manager_transient_refresh_retry_and_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from google.auth.exceptions import TransportError
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("zotero_nb_mcp.auth.time.sleep", sleeps.append)
+    token_path = tmp_path / "token.json"
+    token_path.write_text(json.dumps({"token": "old"}), encoding="utf-8")
+
+    class _FailCred:
+        token = None
+        valid = False
+        calls = 0
+
+        def refresh(self, req: object) -> None:
+            self.calls += 1
+            raise TransportError("dns glitch")
+
+    cred = _FailCred()
+    monkeypatch.setattr(
+        "zotero_nb_mcp.auth.Credentials.from_authorized_user_file",
+        lambda path, scopes: cred,
+    )
+    settings = Settings(_env_file=None, token_path=token_path, ledger_db_path=tmp_path / "l.db")
+    tm = TokenManager(settings)
+    with pytest.raises(AuthError, match="Transient network error"):
+        tm.get_headers()
+    assert cred.calls == 3
+    assert sleeps == [1.0, 2.0]
+
+
+def test_elapsed_deadline_aborts_before_sending_and_caps_timeout(tmp_path: Path) -> None:
+    import time
+
+    called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={"notebooks": []})
+
+    client = GeminiNotebookClient(FakeTokenManager())
+    client._http = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(NotebookAPIError, match="budget exceeded"):
+        client.list_notebooks(deadline=time.monotonic() - 1.0)
+    assert called is False
+
+    seen_timeouts: list[httpx.Timeout] = []
+    orig_req = client._http.request
+
+    def spy_request(method: str, url: str, **kwargs):
+        seen_timeouts.append(kwargs["timeout"])
+        return httpx.Response(200, json={"notebooks": []})
+
+    client._http.request = spy_request  # type: ignore[method-assign]
+    client.list_notebooks(deadline=time.monotonic() + 3.0)
+    assert seen_timeouts and seen_timeouts[0].read <= 3.0
+
+
+def test_empty_final_excludes_failed_and_preexisting_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("zotero_nb_mcp.client.time.sleep", lambda _: None)
+    payload_file = tmp_path / "doc.pdf"
+    payload_file.write_bytes(b"a" * 1024)
+    upload_url = "https://upload.example.test/s2"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cmd = request.headers.get("X-Goog-Upload-Command")
+        if cmd == "start":
+            return httpx.Response(200, headers={"X-Goog-Upload-URL": upload_url})
+        if cmd == "upload, finalize":
+            raise httpx.ConnectError("drop", request=request)
+        if cmd == "query":
+            return httpx.Response(200, headers={"X-Goog-Upload-Status": "final"})
+        return httpx.Response(
+            200,
+            json={
+                "sources": [
+                    {"name": "notebooks/nb1/sources/old-failed", "displayName": "doc.pdf", "state": "FAILED"},
+                    {"name": "notebooks/nb1/sources/old-active", "displayName": "doc.pdf", "state": "ACTIVE"},
+                    {"name": "notebooks/nb1/sources/brand-new", "displayName": "doc.pdf", "state": "PROCESSING"},
+                ]
+            },
+        )
+
+    c = GeminiNotebookClient(FakeTokenManager())
+    c._http = httpx.Client(transport=httpx.MockTransport(handler))
+    src = c.upload_file_resumable(
+        "notebooks/nb1",
+        payload_file,
+        "application/pdf",
+        "doc.pdf",
+        1024,
+        existing_source_names={"notebooks/nb1/sources/old-active"},
+    )
+    assert src.name == "notebooks/nb1/sources/brand-new"
+
+
+def test_upload_rewind_without_progress_terminates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("zotero_nb_mcp.client.time.sleep", lambda _: None)
+    payload_file = tmp_path / "big.pdf"
+    payload_file.write_bytes(b"a" * (CHUNK_GRANULARITY * 3))
+    upload_url = "https://upload.example.test/rewind"
+    reqs = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal reqs
+        reqs += 1
+        cmd = request.headers.get("X-Goog-Upload-Command")
+        if cmd == "start":
+            return httpx.Response(200, headers={"X-Goog-Upload-URL": upload_url})
+        if cmd == "query":
+            # Missing X-Goog-Upload-Size-Received rewinds to 0
+            return httpx.Response(200, headers={"X-Goog-Upload-Status": "active"})
+        return httpx.Response(503, text="err") if reqs % 2 == 0 else httpx.Response(
+            200, headers={"X-Goog-Upload-Status": "active"}
+        )
+
+    c = GeminiNotebookClient(FakeTokenManager(), chunk_size=CHUNK_GRANULARITY)
+    c._http = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(NotebookAPIError):
+        c.upload_file_resumable(
+            "notebooks/nb1",
+            payload_file,
+            "application/pdf",
+            "big.pdf",
+            CHUNK_GRANULARITY * 3,
+        )
+    assert reqs < 50
+
+
+def test_token_manager_does_not_resurrect_deleted_token_and_handles_retryable_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from google.auth.exceptions import RefreshError
+
+    token_path = tmp_path / "token.json"
+    token_path.write_text(json.dumps({"token": "t1"}), encoding="utf-8")
+
+    class _Cred:
+        def __init__(self) -> None:
+            self.token = "t1"
+            self.valid = True
+        def refresh(self, req: object) -> None:
+            token_path.unlink(missing_ok=True)
+            self.token = "t-refreshed"
+            self.valid = True
+        def to_json(self) -> str:
+            return json.dumps({"token": self.token})
+
+    cred = _Cred()
+    monkeypatch.setattr(
+        "zotero_nb_mcp.auth.Credentials.from_authorized_user_file",
+        lambda path, scopes: cred,
+    )
+    settings = Settings(_env_file=None, token_path=token_path, ledger_db_path=tmp_path / "l.db")
+    tm = TokenManager(settings)
+    tm.get_headers()
+    tm.get_headers(force_refresh=True)
+    # Deleted token.json must NOT be recreated by write-back
+    assert not token_path.exists()
+
+    # RefreshError(retryable=True) gives transient message instead of "Re-run"
+    token_path.write_text(json.dumps({"token": "t2"}), encoding="utf-8")
+
+    class _RetryableFail:
+        token = None
+        valid = False
+        def refresh(self, req: object) -> None:
+            raise RefreshError("503 backend", retryable=True)
+
+    monkeypatch.setattr(
+        "zotero_nb_mcp.auth.Credentials.from_authorized_user_file",
+        lambda path, scopes: _RetryableFail(),
+    )
+    tm2 = TokenManager(settings)
+    with pytest.raises(AuthError, match="Transient server error"):
+        tm2.get_headers()
+
+
+def test_rate_limiter_estimate_wait_small_max_no_index_error() -> None:
+    from zotero_nb_mcp.client import _WriteRateLimiter
+
+    lim = _WriteRateLimiter(max_per_minute=2)
+    wait = lim.estimate_wait_for(3)
+    assert wait >= 60.0
+    lim1 = _WriteRateLimiter(max_per_minute=1)
+    assert lim1.estimate_wait_for(3) >= 120.0
+    assert lim.estimate_wait_for(2) == 0.0
+    assert lim.estimate_wait_for(0) == 0.0
+

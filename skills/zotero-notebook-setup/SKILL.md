@@ -14,16 +14,16 @@ exposing credentials.
 
 ## 1. Run secret-free diagnostics
 
-Run:
+Run (replacing `<PLUGIN_ROOT>` with your installed plugin directory, e.g., `~/.gemini/config/plugins/zotero-gemini-notebook`, `~/.codex/plugins/zotero-gemini-notebook`, `~/.cursor/plugins/local/zotero-gemini-notebook`, or `~/.gemini/extensions/zotero-gemini-notebook`):
 
 ```bash
-uv run --quiet --frozen --no-dev zotero-nb-mcp --doctor
+uv run --quiet --frozen --no-dev --project "<PLUGIN_ROOT>" zotero-nb-mcp --doctor
 ```
 
 (Or `zotero-nb-mcp --doctor` if installed on `PATH`; pass `--json` for structured
 output.) This inspects platform, auto-discovered Zotero `storage` / linked
-attachment paths from `prefs.js`, token presence (boolean only), client secret
-presence (boolean only), GCP project ID, and ledger location without ever
+attachment paths from `prefs.js`, token and ADC presence (boolean only), client
+secret presence (boolean only), GCP project ID, and ledger location without ever
 reading secret contents.
 
 ## 2. Save persistent shared configuration
@@ -46,18 +46,23 @@ Pause and ask the user to complete one of the two supported login flows:
 
 - **Option A — Desktop OAuth (`client_secret.json`):**
   1. Enable the Gemini Notebook API in Google Cloud Console and download an OAuth Desktop client JSON to `~/.config/zotero-nb-mcp/client_secret.json`.
-  2. Run `ZOTERO_NB_CLIENT_SECRET=~/.config/zotero-nb-mcp/client_secret.json zotero-nb-mcp --auth`.
+  2. Run (export `ZOTERO_NB_TOKEN_PATH` too if you configured a custom path in host `userConfig`, since shell commands do not inherit plugin settings):
+     ```bash
+     ZOTERO_NB_CLIENT_SECRET=~/.config/zotero-nb-mcp/client_secret.json \
+       uv run --quiet --frozen --no-dev --project "<PLUGIN_ROOT>" zotero-nb-mcp --auth
+     ```
 - **Option B — `gcloud` Application Default Credentials (ADC):**
   ```bash
   gcloud services enable notebook.googleapis.com
-  gcloud auth application-default login --scopes="https://www.googleapis.com/auth/notebook"
+  gcloud auth application-default login \
+    --scopes="https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/notebook"
   ```
   Set `ZOTERO_NB_GCP_PROJECT` to the GCP project ID for `x-goog-user-project`.
 
 ## 4. Verify live access
 
 ```bash
-zotero-nb-mcp --smoke-test
+uv run --quiet --frozen --no-dev --project "<PLUGIN_ROOT>" zotero-nb-mcp --smoke-test
 ```
 
 Expected output: `Auth OK. Accessible notebooks: <N>`.

@@ -13,6 +13,10 @@ import os
 import re
 import shutil
 import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -60,12 +64,32 @@ _PREF_RE = re.compile(
 )
 
 
-def _discover_zotero_roots(home: Path) -> list[Path]:
-    roaming = (
-        Path(os.environ["APPDATA"])
-        if home == Path.home() and os.environ.get("APPDATA")
-        else home / "AppData" / "Roaming"
-    )
+def _roaming_appdata(home: Path, *, use_env_appdata: bool) -> Path:
+    if use_env_appdata and os.environ.get("APPDATA"):
+        return Path(os.environ["APPDATA"])
+    return home / "AppData" / "Roaming"
+
+
+def _is_overly_broad_root(candidate: Path, base_home: Path) -> str | None:
+    try:
+        resolved = candidate.resolve()
+        resolved_home = base_home.resolve()
+    except OSError:
+        return None
+    if resolved == Path(resolved.anchor):
+        return "filesystem/drive root"
+    if resolved == resolved_home:
+        return "user home directory"
+    if resolved_home.is_relative_to(resolved):
+        return "parent of user home directory"
+    config_dir = (base_home / ".config").resolve()
+    if config_dir.is_relative_to(resolved):
+        return "contains user config directory"
+    return None
+
+
+def _discover_zotero_roots(home: Path, *, use_env_appdata: bool = False) -> list[Path]:
+    roaming = _roaming_appdata(home, use_env_appdata=use_env_appdata)
     candidates: list[Path] = [home / "Zotero" / "storage"]
     for profiles_dir in (
         home / ".zotero" / "zotero",
@@ -93,12 +117,22 @@ def _discover_zotero_roots(home: Path) -> list[Path]:
     found: list[Path] = []
     for candidate in candidates:
         try:
-            resolved = candidate.expanduser().resolve()
-        except OSError:
+            expanded = candidate.expanduser()
+            resolved = expanded.resolve()
+        except (OSError, RuntimeError):
             continue
-        if resolved.is_dir() and resolved not in seen:
+        if not resolved.is_dir() or resolved in seen:
+            continue
+        broad_reason = _is_overly_broad_root(resolved, home)
+        if broad_reason:
+            print(
+                f"Warning: Skipping overly broad discovered Zotero root ({broad_reason}): {resolved}",
+                file=sys.stderr,
+            )
             seen.add(resolved)
-            found.append(resolved)
+            continue
+        seen.add(resolved)
+        found.append(Path(os.path.normpath(str(expanded))))
     return found
 
 
@@ -120,7 +154,12 @@ def _ignore_for_copy(directory: str, names: list[str]) -> set[str]:
 def _backup_file(path: Path, dry_run: bool) -> Path | None:
     if not path.is_file():
         return None
-    backup = path.with_name(path.name + ".bak")
+    primary = path.with_name(path.name + ".bak")
+    if primary.exists():
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.name}.{ts}.bak")
+    else:
+        backup = primary
     if dry_run:
         print(f"[dry-run] Would back up {path} -> {backup}")
         return backup
@@ -129,42 +168,159 @@ def _backup_file(path: Path, dry_run: bool) -> Path | None:
     return backup
 
 
+def _read_json_object(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Malformed JSON in existing config {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"Expected JSON object in existing config {path}, got {type(data).__name__}."
+        )
+    return data
+
+
 def _write_json(path: Path, payload: dict[str, Any], dry_run: bool) -> None:
     encoded = json.dumps(payload, indent=2) + "\n"
-    # Verify round-trip JSON syntax before writing
     json.loads(encoded)
     if dry_run:
         print(f"[dry-run] Would write JSON config: {path}")
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(encoded, encoding="utf-8")
-    # Re-verify written file
-    json.loads(path.read_text(encoding="utf-8"))
+    # Follow symlinks (e.g., dotfile-managed configs) and preserve existing file mode.
+    target = path.resolve(strict=False) if path.is_symlink() else path
+    orig_mode: int | None = None
+    if target.exists():
+        try:
+            orig_mode = target.stat().st_mode & 0o777
+        except OSError:
+            orig_mode = None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(encoded)
+            fh.flush()
+        if orig_mode is not None:
+            try:
+                os.chmod(tmp_path, orig_mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    json.loads(target.read_text(encoding="utf-8"))
     print(f"Updated {path}")
 
 
+def _rename_with_retry(src: Path, dst: Path) -> None:
+    """Retry transient Windows WinError 5 / 32 locks (Defender/indexer/Dropbox)."""
+    delays = (0.05, 0.15, 0.3, 0.6)
+    for attempt in range(len(delays) + 1):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            if attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
 def _copy_plugin(repo_root: Path, dest: Path, dry_run: bool) -> None:
+    src_resolved = repo_root.resolve()
+    dest_resolved = dest.resolve()
+
+    if (
+        dest_resolved == src_resolved
+        or src_resolved.is_relative_to(dest_resolved)
+        or dest_resolved.is_relative_to(src_resolved)
+    ):
+        raise RuntimeError(
+            f"Refusing to overwrite {dest} because it overlaps source repository {repo_root}."
+        )
+
     if dry_run:
         print(f"[dry-run] Would copy plugin package {repo_root} -> {dest}")
         return
+
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        shutil.rmtree(dest)
-    shutil.copytree(repo_root, dest, ignore=_ignore_for_copy)
+    token = uuid.uuid4().hex[:8]
+    staged_tree = dest.parent / f".{dest.name}.stage-{token}"
+    old_backup = dest.parent / f".{dest.name}.old-{token}"
+    moved_old = False
+    swap_succeeded = False
+    try:
+        shutil.copytree(repo_root, staged_tree, ignore=_ignore_for_copy)
+
+        # Preserve any extension-local .env file (e.g., Gemini CLI extension settings).
+        if dest.is_dir() and not dest.is_symlink():
+            existing_env = dest / ".env"
+            if existing_env.is_file():
+                shutil.copy2(existing_env, staged_tree / ".env")
+                try:
+                    os.chmod(staged_tree / ".env", 0o600)
+                except OSError:
+                    pass
+
+        if dest.is_symlink():
+            dest.unlink()
+        elif dest.exists():
+            _rename_with_retry(dest, old_backup)
+            moved_old = True
+
+        try:
+            _rename_with_retry(staged_tree, dest)
+            swap_succeeded = True
+        except BaseException:
+            if moved_old and old_backup.exists() and not dest.exists():
+                try:
+                    _rename_with_retry(old_backup, dest)
+                except OSError as restore_exc:
+                    print(
+                        f"ERROR: Rollback failed ({restore_exc}). Previous install preserved at {old_backup}",
+                        file=sys.stderr,
+                    )
+            elif moved_old and old_backup.exists():
+                print(
+                    f"ERROR: Destination {dest} reappeared during swap. "
+                    f"Previous install preserved at {old_backup}",
+                    file=sys.stderr,
+                )
+            raise
+    finally:
+        if staged_tree.exists():
+            shutil.rmtree(staged_tree, ignore_errors=True)
+        # Only remove old_backup after the new tree is safely in place.
+        if swap_succeeded and old_backup.exists():
+            shutil.rmtree(old_backup, ignore_errors=True)
+
     print(f"Installed plugin package to {dest}")
 
 
-def _claude_desktop_config_path(home: Path) -> Path:
+def _claude_desktop_config_path(home: Path, *, use_env_appdata: bool = False) -> Path:
     if sys.platform == "darwin":
         return home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
     if sys.platform == "win32":
-        appdata = (
-            Path(os.environ["APPDATA"])
-            if home == Path.home() and os.environ.get("APPDATA")
-            else home / "AppData" / "Roaming"
-        )
+        appdata = _roaming_appdata(home, use_env_appdata=use_env_appdata)
         return appdata / "Claude" / "claude_desktop_config.json"
     return home / ".config" / "Claude" / "claude_desktop_config.json"
+
+
+def _parse_env_key(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    if stripped.startswith("export "):
+        stripped = stripped[len("export ") :].strip()
+    if "=" not in stripped:
+        return None
+    key = stripped.split("=", 1)[0].strip()
+    return key or None
 
 
 def _update_env_file(
@@ -172,6 +328,7 @@ def _update_env_file(
     *,
     allowed_roots: str | None,
     gcp_project: str | None,
+    use_env_appdata: bool = False,
     dry_run: bool,
 ) -> None:
     env_path = home / ".config" / "zotero-nb-mcp" / ".env"
@@ -179,12 +336,16 @@ def _update_env_file(
     if env_path.is_file():
         existing_lines = env_path.read_text(encoding="utf-8").splitlines()
 
+    existing_keys = {
+        key for line in existing_lines if (key := _parse_env_key(line)) is not None
+    }
+
     updates: dict[str, str] = {}
     if allowed_roots:
         updates["ZOTERO_NB_ALLOWED_ROOTS"] = allowed_roots
     else:
-        discovered = _discover_zotero_roots(home)
-        if discovered and not any(line.startswith("ZOTERO_NB_ALLOWED_ROOTS=") for line in existing_lines):
+        discovered = _discover_zotero_roots(home, use_env_appdata=use_env_appdata)
+        if discovered and "ZOTERO_NB_ALLOWED_ROOTS" not in existing_keys:
             updates["ZOTERO_NB_ALLOWED_ROOTS"] = os.pathsep.join(str(p) for p in discovered)
 
     if gcp_project:
@@ -201,16 +362,13 @@ def _update_env_file(
     new_lines: list[str] = []
     handled: set[str] = set()
     for line in existing_lines:
-        stripped = line.strip()
-        replaced = False
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            key = stripped.split("=", 1)[0].strip()
-            if key in updates:
+        key = _parse_env_key(line)
+        if key is not None and key in updates:
+            if key not in handled:
                 new_lines.append(f"{key}={updates[key]}")
                 handled.add(key)
-                replaced = True
-        if not replaced:
-            new_lines.append(line)
+            continue
+        new_lines.append(line)
 
     for key, val in updates.items():
         if key not in handled:
@@ -218,20 +376,40 @@ def _update_env_file(
 
     content = "\n".join(new_lines) + "\n"
     if dry_run:
-        print(f"[dry-run] Would write env file: {env_path} (keys: {', '.join(updates)})")
+        print(f"[dry-run] Would write env file: {env_path}")
+        for key, val in updates.items():
+            print(f"[dry-run]   {key}={val}")
         return
 
-    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_target = env_path.resolve(strict=False) if env_path.is_symlink() else env_path
+    parent_existed = env_target.parent.exists()
+    env_target.parent.mkdir(parents=True, exist_ok=True)
+    if not parent_existed:
+        try:
+            os.chmod(env_target.parent, 0o700)
+        except OSError:
+            pass
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{env_target.name}.", suffix=".tmp", dir=env_target.parent
+    )
+    tmp_path = Path(tmp_name)
     try:
-        os.chmod(env_path.parent, 0o700)
-    except OSError:
-        pass
-    env_path.write_text(content, encoding="utf-8")
-    try:
-        os.chmod(env_path, 0o600)
-    except OSError:
-        pass
-    print(f"Updated {env_path} (keys: {', '.join(updates)})")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, env_target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    print(f"Updated {env_path}:")
+    for key, val in updates.items():
+        print(f"  {key}={val}")
 
 
 def _install_codex(repo_root: Path, home: Path, dry_run: bool) -> None:
@@ -240,7 +418,7 @@ def _install_codex(repo_root: Path, home: Path, dry_run: bool) -> None:
 
     marketplace_path = home / ".agents" / "plugins" / "marketplace.json"
     if marketplace_path.is_file():
-        data = json.loads(marketplace_path.read_text(encoding="utf-8"))
+        data = _read_json_object(marketplace_path)
     else:
         data = {
             "name": "local-plugins",
@@ -249,6 +427,10 @@ def _install_codex(repo_root: Path, home: Path, dry_run: bool) -> None:
         }
 
     plugins = data.setdefault("plugins", [])
+    if not isinstance(plugins, list):
+        raise RuntimeError(
+            f"Expected 'plugins' array in {marketplace_path}, got {type(plugins).__name__}."
+        )
     entry = {
         "name": PLUGIN_NAME,
         "source": {"source": "local", "path": f"./.codex/plugins/{PLUGIN_NAME}"},
@@ -274,17 +456,45 @@ def _install_claude_desktop(
     *,
     allowed_roots: str | None,
     gcp_project: str | None,
+    use_env_appdata: bool = False,
     dry_run: bool,
 ) -> None:
-    cfg_path = _claude_desktop_config_path(home)
-    if cfg_path.is_file():
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    else:
-        data = {}
+    cfg_path = _claude_desktop_config_path(home, use_env_appdata=use_env_appdata)
+    data = _read_json_object(cfg_path)
 
     servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise RuntimeError(
+            f"Expected 'mcpServers' object in {cfg_path}, got {type(servers).__name__}."
+        )
+
+    existing_entry = servers.get(PLUGIN_NAME)
+    if not isinstance(existing_entry, dict):
+        existing_entry = {}
+
+    existing_cmd = existing_entry.get("command")
+    if (
+        isinstance(existing_cmd, str)
+        and Path(existing_cmd).is_absolute()
+        and Path(existing_cmd).name.lower() in {"uv", "uv.exe"}
+        and Path(existing_cmd).is_file()
+    ):
+        uv_command = existing_cmd
+    else:
+        uv_command = shutil.which("uv") or "uv"
+    merged_env: dict[str, str] = {}
+    if isinstance(existing_entry.get("env"), dict):
+        merged_env.update(
+            {str(k): str(v) for k, v in existing_entry["env"].items()}
+        )
+    if allowed_roots:
+        merged_env["ZOTERO_NB_ALLOWED_ROOTS"] = allowed_roots
+    if gcp_project:
+        merged_env["ZOTERO_NB_GCP_PROJECT"] = gcp_project
+
     server_entry: dict[str, Any] = {
-        "command": "uv",
+        **existing_entry,
+        "command": uv_command,
         "args": [
             "run",
             "--quiet",
@@ -295,13 +505,8 @@ def _install_claude_desktop(
             "zotero-nb-mcp",
         ],
     }
-    env: dict[str, str] = {}
-    if allowed_roots:
-        env["ZOTERO_NB_ALLOWED_ROOTS"] = allowed_roots
-    if gcp_project:
-        env["ZOTERO_NB_GCP_PROJECT"] = gcp_project
-    if env:
-        server_entry["env"] = env
+    if merged_env:
+        server_entry["env"] = merged_env
     servers[PLUGIN_NAME] = server_entry
 
     _backup_file(cfg_path, dry_run)
@@ -320,6 +525,7 @@ def install_targets(
     allowed_roots: str | None = None,
     gcp_project: str | None = None,
     dry_run: bool = False,
+    use_env_appdata: bool = False,
 ) -> None:
     repo_root = repo_root.resolve()
     home = home.expanduser().resolve()
@@ -329,36 +535,47 @@ def install_targets(
         else list(dict.fromkeys(targets))
     )
 
+    errors: list[tuple[str, Exception]] = []
     for target in selected:
-        if target == "env":
-            _update_env_file(
-                home,
-                allowed_roots=allowed_roots,
-                gcp_project=gcp_project,
-                dry_run=dry_run,
-            )
-        elif target == "antigravity":
-            _copy_plugin(repo_root, home / ".gemini" / "config" / "plugins" / PLUGIN_NAME, dry_run)
-        elif target == "cursor":
-            _copy_plugin(repo_root, home / ".cursor" / "plugins" / "local" / PLUGIN_NAME, dry_run)
-        elif target == "codex":
-            _install_codex(repo_root, home, dry_run)
-        elif target == "claude-desktop":
-            _install_claude_desktop(
-                repo_root,
-                home,
-                allowed_roots=allowed_roots,
-                gcp_project=gcp_project,
-                dry_run=dry_run,
-            )
-        elif target == "claude-code":
-            print(
-                "Claude Code: register via CLI (avoids touching internal plugin cache):\n"
-                f'  claude plugin marketplace add "{repo_root}"\n'
-                f"  claude plugin install {PLUGIN_NAME}@{MARKETPLACE_NAME}"
-            )
-        elif target == "gemini-cli":
-            _copy_plugin(repo_root, home / ".gemini" / "extensions" / PLUGIN_NAME, dry_run)
+        try:
+            if target == "env":
+                _update_env_file(
+                    home,
+                    allowed_roots=allowed_roots,
+                    gcp_project=gcp_project,
+                    use_env_appdata=use_env_appdata,
+                    dry_run=dry_run,
+                )
+            elif target == "antigravity":
+                _copy_plugin(repo_root, home / ".gemini" / "config" / "plugins" / PLUGIN_NAME, dry_run)
+            elif target == "cursor":
+                _copy_plugin(repo_root, home / ".cursor" / "plugins" / "local" / PLUGIN_NAME, dry_run)
+            elif target == "codex":
+                _install_codex(repo_root, home, dry_run)
+            elif target == "claude-desktop":
+                _install_claude_desktop(
+                    repo_root,
+                    home,
+                    allowed_roots=allowed_roots,
+                    gcp_project=gcp_project,
+                    use_env_appdata=use_env_appdata,
+                    dry_run=dry_run,
+                )
+            elif target == "claude-code":
+                print(
+                    "Claude Code: register via CLI (avoids touching internal plugin cache):\n"
+                    f'  claude plugin marketplace add "{repo_root}"\n'
+                    f"  claude plugin install {PLUGIN_NAME}@{MARKETPLACE_NAME}"
+                )
+            elif target == "gemini-cli":
+                _copy_plugin(repo_root, home / ".gemini" / "extensions" / PLUGIN_NAME, dry_run)
+        except Exception as exc:
+            errors.append((target, exc))
+            print(f"ERROR [{target}]: {exc}", file=sys.stderr)
+
+    if errors:
+        summary = ", ".join(f"{t}: {e}" for t, e in errors)
+        raise RuntimeError(f"One or more targets failed ({summary})")
 
 
 def main() -> None:
@@ -374,7 +591,7 @@ def main() -> None:
     parser.add_argument(
         "--home",
         type=Path,
-        default=Path.home(),
+        default=None,
         help="Override user home directory.",
     )
     parser.add_argument(
@@ -400,14 +617,22 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    install_targets(
-        args.repo_root,
-        args.home,
-        args.target or ["all"],
-        allowed_roots=args.allowed_roots,
-        gcp_project=args.gcp_project,
-        dry_run=args.dry_run,
-    )
+    use_env_appdata = args.home is None
+    home = args.home if args.home is not None else Path.home()
+
+    try:
+        install_targets(
+            args.repo_root,
+            home,
+            args.target or ["all"],
+            allowed_roots=args.allowed_roots,
+            gcp_project=args.gcp_project,
+            dry_run=args.dry_run,
+            use_env_appdata=use_env_appdata,
+        )
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

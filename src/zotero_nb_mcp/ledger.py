@@ -53,6 +53,16 @@ class IngestionLedger:
                 """
             )
 
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> IngestionLedger:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
     def find_duplicate(
         self,
         notebook_name: str,
@@ -69,7 +79,8 @@ class IngestionLedger:
             if citekey:
                 row = self._conn.execute(
                     "SELECT * FROM ingested_items "
-                    "WHERE notebook_name = ? AND lower(citekey) = lower(?)",
+                    "WHERE notebook_name = ? AND lower(citekey) = lower(?) "
+                    "ORDER BY created_at DESC LIMIT 1",
                     (notebook_name, citekey.strip()),
                 ).fetchone()
                 if row:
@@ -88,9 +99,90 @@ class IngestionLedger:
         size_bytes: int,
         metadata: dict[str, Any],
         notes_markdown: str | None = None,
+        supersede_citekey: bool = False,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
+        citekey_raw = metadata.get("citekey")
+        citekey_clean = (
+            citekey_raw.strip()
+            if isinstance(citekey_raw, str) and citekey_raw.strip()
+            else None
+        )
+
+        def _non_empty_str(val: Any) -> str | None:
+            if val is None:
+                return None
+            s = str(val).strip()
+            return s or None
+
+        def _non_empty_list(val: Any) -> list[Any] | None:
+            if isinstance(val, list) and len(val) > 0:
+                return val
+            return None
+
         with self._lock, self._conn:
+            existing_row = self._conn.execute(
+                "SELECT * FROM ingested_items WHERE notebook_name = ? AND sha256 = ?",
+                (notebook_name, sha256),
+            ).fetchone()
+            existing = dict(existing_row) if existing_row else None
+
+            prior_ck_rows: list[dict[str, Any]] = []
+            if citekey_clean and supersede_citekey:
+                prior_ck_rows = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        "SELECT * FROM ingested_items "
+                        "WHERE notebook_name = ? AND lower(citekey) = lower(?) AND sha256 != ? "
+                        "ORDER BY created_at DESC",
+                        (notebook_name, citekey_clean, sha256),
+                    ).fetchall()
+                ]
+            sources_to_merge: list[dict[str, Any]] = []
+            if existing is not None:
+                sources_to_merge.append(existing)
+            sources_to_merge.extend(prior_ck_rows)
+
+            def _pick_str(new_val: Any, col: str) -> str | None:
+                cleaned = _non_empty_str(new_val)
+                if cleaned is not None:
+                    return cleaned
+                for row in sources_to_merge:
+                    prev = _non_empty_str(row.get(col))
+                    if prev is not None:
+                        return prev
+                return None
+
+            def _pick_json_list(new_val: Any, col: str) -> str:
+                lst = _non_empty_list(new_val)
+                if lst is not None:
+                    return json.dumps(lst, ensure_ascii=False)
+                for row in sources_to_merge:
+                    raw = row.get(col)
+                    if isinstance(raw, str) and raw.strip() and raw.strip() != "[]":
+                        return raw
+                return "[]"
+
+            merged_citekey = _pick_str(citekey_clean, "citekey")
+            merged_zotero_key = _pick_str(metadata.get("zotero_key"), "zotero_key")
+            merged_title = _pick_str(metadata.get("title"), "title")
+            merged_authors = _pick_json_list(metadata.get("authors"), "authors")
+            merged_year = _pick_str(metadata.get("year"), "year")
+            merged_venue = _pick_str(metadata.get("venue"), "venue")
+            merged_doi = _pick_str(metadata.get("doi"), "doi")
+            merged_url = _pick_str(metadata.get("url"), "url")
+            merged_collections = _pick_json_list(metadata.get("collections"), "collections")
+            merged_tags = _pick_json_list(metadata.get("tags"), "tags")
+            merged_notes = _pick_str(notes_markdown, "notes_markdown")
+
+            if supersede_citekey and citekey_clean:
+                # Only supersede rows whose source_name is replaced; keep existing data merged.
+                self._conn.execute(
+                    "DELETE FROM ingested_items "
+                    "WHERE notebook_name = ? AND lower(citekey) = lower(?) AND sha256 != ?",
+                    (notebook_name, citekey_clean, sha256),
+                )
+
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO ingested_items (
@@ -103,22 +195,22 @@ class IngestionLedger:
                 (
                     notebook_name,
                     sha256,
-                    metadata.get("citekey"),
-                    metadata.get("zotero_key"),
+                    merged_citekey,
+                    merged_zotero_key,
                     display_name,
                     source_name,
                     file_path,
                     mime_type,
                     size_bytes,
-                    metadata.get("title"),
-                    json.dumps(metadata.get("authors") or [], ensure_ascii=False),
-                    str(metadata["year"]) if metadata.get("year") is not None else None,
-                    metadata.get("venue"),
-                    metadata.get("doi"),
-                    metadata.get("url"),
-                    json.dumps(metadata.get("collections") or [], ensure_ascii=False),
-                    json.dumps(metadata.get("tags") or [], ensure_ascii=False),
-                    notes_markdown,
+                    merged_title,
+                    merged_authors,
+                    merged_year,
+                    merged_venue,
+                    merged_doi,
+                    merged_url,
+                    merged_collections,
+                    merged_tags,
+                    merged_notes,
                     now,
                 ),
             )

@@ -124,6 +124,7 @@ class ZoteroMetadata(BaseModel):
         "citekey",
         "zotero_key",
         "title",
+        "year",
         "venue",
         "url",
         "display_name_override",
@@ -141,7 +142,7 @@ class ZoteroMetadata(BaseModel):
         if not isinstance(value, str):
             return value
         cleaned = re.sub(
-            r"^(https?://(dx\.)?doi\.org/|doi:\s*)",
+            r"^(?:(?:https?://)?(?:(?:dx|www)\.)?doi\.org/|doi\s*[:\s]+)",
             "",
             value.strip(),
             flags=re.IGNORECASE,
@@ -296,6 +297,9 @@ class SingleDocumentResult(BaseModel):
     sha256: str
     notes_captured: bool = False
     notes_source_name: str | None = None
+    notes_error: str | None = None
+    status_error: str | None = None
+    ledger_error: str | None = None
     error: dict[str, Any] | None = None
 
 
@@ -343,6 +347,7 @@ class ManifestPublishResult(BaseModel):
     entry_count: int
     manifest_source_name: str
     notes_source_name: str | None = None
+    notes_error: str | None = None
 
 
 class SimpleSourceCreatedResult(BaseModel):

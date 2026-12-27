@@ -214,14 +214,17 @@ def test_codex_cursor_and_gemini_cli_manifests() -> None:
     assert (REPO_ROOT / cursor["logo"]).is_file()
     _check_relative_file_exists(cursor["skills"])
     cursor_srv = cursor["mcpServers"]["zotero-gemini-notebook"]
-    assert cursor_srv["command"] == "uvx"
+    assert cursor_srv["command"] == "uv"
+    assert "--frozen" in cursor_srv["args"]
     assert "${CURSOR_PLUGIN_ROOT}" in cursor_srv["args"]
+    assert cursor_srv["cwd"] == "${CURSOR_PLUGIN_ROOT}"
 
     gemini = _load_json("gemini-extension.json")
     assert gemini["name"] == "zotero-gemini-notebook"
     assert (REPO_ROOT / gemini["contextFileName"]).is_file()
     gem_srv = gemini["mcpServers"]["zotero-gemini-notebook"]
-    assert gem_srv["command"] == "uvx"
+    assert gem_srv["command"] == "uv"
+    assert "--frozen" in gem_srv["args"]
     assert "${extensionPath}" in gem_srv["args"]
     env_vars = {s["envVar"] for s in gemini["settings"]}
     assert env_vars == {
@@ -319,7 +322,7 @@ def test_install_plugin_dry_run_and_backups(tmp_path: Path) -> None:
     env_file.write_text("ZOTERO_NB_LEDGER_DB=/custom/ledger.db\n", encoding="utf-8")
 
     # Dry run must not write or back up anything
-    mod.install_targets(fake_home.parent, fake_home, ["all"], dry_run=True)
+    mod.install_targets(REPO_ROOT, fake_home, ["all"], dry_run=True)
     assert not (fake_home / ".gemini" / "config" / "plugins" / "zotero-gemini-notebook").exists()
     assert not claude_cfg.with_name(claude_cfg.name + ".bak").exists()
     assert not codex_mp.with_name(codex_mp.name + ".bak").exists()
@@ -360,6 +363,80 @@ def test_install_plugin_dry_run_and_backups(tmp_path: Path) -> None:
     assert "ZOTERO_NB_GCP_PROJECT=demo-proj" in env_text
     if os.name == "posix":
         assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+    # Gemini CLI extension-local .env must survive reinstall
+    gem_env = fake_home / ".gemini" / "extensions" / "zotero-gemini-notebook" / ".env"
+    gem_env.write_text("ZOTERO_NB_GCP_PROJECT=keep-me\n", encoding="utf-8")
+    mod.install_targets(REPO_ROOT, fake_home, ["gemini-cli"], dry_run=False)
+    assert gem_env.read_text(encoding="utf-8") == "ZOTERO_NB_GCP_PROJECT=keep-me\n"
+
+    # Re-running installer preserves initial Claude Desktop .bak and merges custom env
+    custom_uv_path = (tmp_path / "custom" / ("uv.exe" if os.name == "nt" else "uv")).resolve()
+    custom_uv_path.parent.mkdir(parents=True, exist_ok=True)
+    custom_uv_path.write_text("#!/bin/sh\n", encoding="utf-8")
+    custom_uv = str(custom_uv_path)
+    custom_cfg = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    custom_cfg["mcpServers"]["zotero-gemini-notebook"]["env"] = {"ZOTERO_NB_TOKEN_PATH": "/my/token.json"}
+    custom_cfg["mcpServers"]["zotero-gemini-notebook"]["command"] = custom_uv
+    claude_cfg.write_text(json.dumps(custom_cfg), encoding="utf-8")
+    mod.install_targets(REPO_ROOT, fake_home, ["claude-desktop"], gcp_project="p2", dry_run=False)
+    merged = json.loads(claude_cfg.read_text(encoding="utf-8"))["mcpServers"]["zotero-gemini-notebook"]
+    assert merged["command"] == custom_uv
+    assert merged["env"]["ZOTERO_NB_TOKEN_PATH"] == "/my/token.json"
+    assert merged["env"]["ZOTERO_NB_GCP_PROJECT"] == "p2"
+    # Original .bak must still contain original_claude
+    assert json.loads(claude_cfg.with_name(claude_cfg.name + ".bak").read_text()) == original_claude
+
+    # Self-overwrite refusal when repo_root == dest
+    installed_antigravity = fake_home / ".gemini" / "config" / "plugins" / "zotero-gemini-notebook"
+    with pytest.raises(RuntimeError, match="Refusing to overwrite"):
+        mod.install_targets(installed_antigravity, fake_home, ["antigravity"], dry_run=False)
+    assert (installed_antigravity / "plugin.json").is_file()
+
+    # Normalized env key detection preserves KEY = value and does not overwrite with discovered roots
+    env_file.write_text("ZOTERO_NB_ALLOWED_ROOTS = /custom/papers\n", encoding="utf-8")
+    mod.install_targets(REPO_ROOT, fake_home, ["env"], dry_run=False)
+    assert env_file.read_text(encoding="utf-8") == "ZOTERO_NB_ALLOWED_ROOTS = /custom/papers\n"
+
+    # Existing uvx command in Claude Desktop entry is upgraded to uv (never produces `uvx run`)
+    bad_cfg = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    bad_cfg["mcpServers"]["zotero-gemini-notebook"]["command"] = "uvx"
+    claude_cfg.write_text(json.dumps(bad_cfg), encoding="utf-8")
+    mod.install_targets(REPO_ROOT, fake_home, ["claude-desktop"], dry_run=False)
+    fixed_cmd = json.loads(claude_cfg.read_text(encoding="utf-8"))["mcpServers"]["zotero-gemini-notebook"]["command"]
+    assert Path(fixed_cmd).name.lower() in {"uv", "uv.exe"}
+
+
+def test_installer_preserves_old_backup_on_failed_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_script("install_plugin", "scripts/install_plugin.py")
+    dest = tmp_path / "dest" / "zotero-gemini-notebook"
+    dest.mkdir(parents=True)
+    (dest / "marker.txt").write_text("original", encoding="utf-8")
+    (dest / ".env").write_text("KEY=KEEP", encoding="utf-8")
+
+    # Simulate rename failing when moving staged_tree -> dest AND failing on restore
+    call_count = 0
+
+    def failing_rename(src: Path, dst: Path) -> None:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            # First rename moves old dest -> old_backup normally
+            src.rename(dst)
+            return
+        raise PermissionError("simulated Windows lock")
+
+    monkeypatch.setattr(mod, "_rename_with_retry", failing_rename)
+    with pytest.raises(PermissionError):
+        mod._copy_plugin(REPO_ROOT, dest, dry_run=False)
+
+    # old_backup MUST still exist in dest.parent instead of being deleted by finally
+    backups = list(dest.parent.glob(".zotero-gemini-notebook.old-*"))
+    assert len(backups) == 1
+    assert (backups[0] / "marker.txt").read_text(encoding="utf-8") == "original"
+    assert (backups[0] / ".env").read_text(encoding="utf-8") == "KEY=KEEP"
 
 
 def test_doctor_discovery_and_no_secret_leak(tmp_path: Path) -> None:
@@ -407,9 +484,21 @@ def test_doctor_discovery_and_no_secret_leak(tmp_path: Path) -> None:
     assert report["client_secret_exists"] is True
     assert report["ready_for_smoke_test"] is True
 
+    # Hermetic subprocess run: isolated HOME/USERPROFILE/APPDATA and stripped ZOTERO_NB_*
+    sub_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("ZOTERO_NB_") and k not in {"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT"}
+    }
+    sub_env["HOME"] = str(tmp_path / "empty_home")
+    sub_env["USERPROFILE"] = str(tmp_path / "empty_home")
+    sub_env["APPDATA"] = str(tmp_path / "empty_appdata")
+    (tmp_path / "empty_home").mkdir()
+    (tmp_path / "empty_appdata").mkdir()
     proc = subprocess.run(
         [sys.executable, "-m", "zotero_nb_mcp.server", "--doctor", "--json"],
-        cwd=REPO_ROOT,
+        cwd=tmp_path,
+        env=sub_env,
         capture_output=True,
         text=True,
         check=True,
@@ -417,6 +506,49 @@ def test_doctor_discovery_and_no_secret_leak(tmp_path: Path) -> None:
     cli_report = json.loads(proc.stdout)
     assert "discovered_zotero_roots" in cli_report
     assert "ready_for_smoke_test" in cli_report
+    assert "adc_exists" in cli_report
+    assert "discovery_warnings" in cli_report
+
+
+def test_doctor_skips_broad_root_and_detects_adc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    profile_dir = fake_home / ".zotero" / "zotero" / "prof.default"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "prefs.js").write_text(
+        f'user_pref("extensions.zotero.baseAttachmentPath", "{fake_home.as_posix()}");\n',
+        encoding="utf-8",
+    )
+    adc = fake_home / ".config" / "gcloud" / "application_default_credentials.json"
+    adc.parent.mkdir(parents=True)
+    adc.write_text('{"type": "authorized_user"}', encoding="utf-8")
+
+    discovered, warnings = discover_zotero_roots(home=fake_home, include_warnings=True)
+    assert fake_home.resolve() not in discovered
+    assert any("user home directory" in w for w in warnings)
+
+    settings = Settings(
+        _env_file=None,
+        token_path=tmp_path / "missing_token.json",
+        ledger_db_path=tmp_path / "ledger.db",
+    )
+    report = run_doctor(settings, home=fake_home)
+    assert report["token_exists"] is False
+    assert report["adc_exists"] is (sys.platform != "win32")
+    assert report["ready_for_smoke_test"] is (sys.platform != "win32")
+
+    # Missing GOOGLE_APPLICATION_CREDENTIALS must NOT fall back to default ADC path
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "does_not_exist.json"))
+    from zotero_nb_mcp.doctor import _detect_adc
+    assert _detect_adc(fake_home, tmp_path / "roaming", allow_env=True) is None
+
+
+def test_mcpb_manifest_default_allowed_roots_empty() -> None:
+    manifest = _load_json("manifest.json")
+    ar = manifest["user_config"]["allowed_roots"]
+    assert ar["type"] == "string"
+    assert ar["default"] == ""
 
 
 def test_settings_env_file_and_ignore_empty(
@@ -442,3 +574,25 @@ def test_settings_env_file_and_ignore_empty(
     monkeypatch.setenv("ZOTERO_NB_GCP_PROJECT", "from-process-env")
     s2 = Settings(_env_file=env_file)
     assert s2.gcp_project_id == "from-process-env"
+
+    # Symlinked root loaded from _env_file (not os.environ) must be preserved in lexical_allowed_roots()
+    monkeypatch.delenv("ZOTERO_NB_ALLOWED_ROOTS", raising=False)
+    real_root = tmp_path / "real_zotero"
+    real_root.mkdir()
+    link_root = tmp_path / "link_zotero"
+    link_root.symlink_to(real_root, target_is_directory=True)
+    link_env = tmp_path / "link.env"
+    link_env.write_text(f"ZOTERO_NB_ALLOWED_ROOTS={link_root}\n", encoding="utf-8")
+    s_link = Settings(_env_file=link_env)
+    lex_roots = s_link.lexical_allowed_roots()
+    assert link_root in lex_roots
+    assert real_root.resolve() in s_link.allowed_roots
+    pdf = real_root / "test.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nhello")
+    from zotero_nb_mcp.validation import resolve_local_file
+    resolved, _, _ = resolve_local_file(
+        str(link_root / "test.pdf"),
+        s_link.allowed_roots,
+        lexical_roots=lex_roots,
+    )
+    assert resolved == pdf.resolve()

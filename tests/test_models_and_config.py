@@ -115,8 +115,11 @@ def test_extra_fields_forbidden(model_cls: type, kwargs: dict) -> None:
     ("raw_doi", "expected"),
     [
         ("https://doi.org/10.1000/xyz123", "10.1000/xyz123"),
+        ("https://www.doi.org/10.1000/xyz123", "10.1000/xyz123"),
+        ("doi.org/10.1000/xyz123", "10.1000/xyz123"),
         ("http://dx.doi.org/10.1038/s41586-020-2649-2", "10.1038/s41586-020-2649-2"),
         ("DOI: 10.1145/1234567.1234568", "10.1145/1234567.1234568"),
+        ("DOI 10.1145/1234567.1234568", "10.1145/1234567.1234568"),
         ("   ", None),
         ("doi:   ", None),
     ],
@@ -136,6 +139,7 @@ def test_blank_optional_metadata_fields_become_none() -> None:
         citekey="   ",
         zotero_key="",
         title="  ",
+        year="",
         venue="",
         url="  ",
         display_name_override="",
@@ -143,6 +147,7 @@ def test_blank_optional_metadata_fields_become_none() -> None:
     assert meta.citekey is None
     assert meta.zotero_key is None
     assert meta.title is None
+    assert meta.year is None
     assert meta.venue is None
     assert meta.url is None
     assert meta.display_name_override is None
@@ -233,7 +238,7 @@ def test_settings_env_aliases_and_defaults(
     assert s1.ledger_db_path == ledger.resolve()
     assert s1.max_writes_per_minute == 12
 
-    # Fallback aliases
+    # Ambient GOOGLE_CLOUD_PROJECT must NOT override or populate gcp_project_id
     monkeypatch.delenv("ZOTERO_NB_CLIENT_SECRET")
     monkeypatch.delenv("ZOTERO_NB_GCP_PROJECT")
     monkeypatch.delenv("ZOTERO_NB_LEDGER_DB")
@@ -244,9 +249,17 @@ def test_settings_env_aliases_and_defaults(
     monkeypatch.setenv("ZOTERO_NB_MAX_WRITES_PER_MINUTE", "9")
     s2 = Settings(_env_file=None)
     assert s2.client_secret_path == secret.resolve()
-    assert s2.gcp_project_id == "proj-fallback"
+    assert s2.gcp_project_id is None
     assert s2.ledger_db_path == ledger.resolve()
     assert s2.max_writes_per_minute == 9
+
+    # List input drops empty entries instead of resolving "" to CWD
+    s3 = Settings(_env_file=None, allowed_roots=["", "   ", str(root1)])
+    assert s3.allowed_roots == (root1.resolve(),)
+
+    # Unknown ~user raises ValidationError cleanly (not raw RuntimeError)
+    with pytest.raises(PydanticValidationError):
+        Settings(_env_file=None, allowed_roots=["~nonexistent_user_xyz_99999/Zotero"])
 
     # Chunk size must be a multiple of 256 KiB
     monkeypatch.setenv("ZOTERO_NB_CHUNK_SIZE", str(CHUNK_GRANULARITY * 2))

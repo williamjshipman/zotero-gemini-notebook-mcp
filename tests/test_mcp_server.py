@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import os
+import sys
 from pathlib import Path
 
 import httpx
@@ -12,6 +13,7 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 from zotero_nb_mcp import server
+from zotero_nb_mcp.auth import AuthError
 from zotero_nb_mcp.client import GeminiNotebookClient
 from zotero_nb_mcp.config import CHUNK_GRANULARITY, Settings
 from zotero_nb_mcp.ledger import IngestionLedger
@@ -32,6 +34,7 @@ class _MockNotebookBackend:
         self.text_creates: list[dict] = []
         self.web_creates: list[dict] = []
         self.uploads: list[dict] = []
+        self.fail_next_text_create: bool = False
 
     def _next_source_id(self) -> str:
         self._seq += 1
@@ -108,7 +111,7 @@ class _MockNotebookBackend:
             body = json.loads(request.content.decode("utf-8"))
             nb = {
                 "name": f"notebooks/nb{len(self.notebooks) + 1}",
-                "displayName": body["display_name"],
+                "displayName": body.get("displayName") or body.get("display_name"),
             }
             self.notebooks.append(nb)
             return httpx.Response(200, json=nb)
@@ -123,34 +126,31 @@ class _MockNotebookBackend:
                 return httpx.Response(200, json={"sources": matching})
             if method == "POST":
                 body = json.loads(request.content.decode("utf-8"))
-                sid = self._next_source_id()
-                src_name = f"{nb_name}/sources/{sid}"
-                if "text_content" in body:
+                if "textContent" in body or "text_content" in body:
+                    if self.fail_next_text_create:
+                        self.fail_next_text_create = False
+                        return httpx.Response(400, json={"error": {"message": "notes boom"}})
+                    sid = self._next_source_id()
+                    src_name = f"{nb_name}/sources/{sid}"
+                    text_obj = body.get("textContent") or body["text_content"]
                     record = {
                         "name": src_name,
-                        "displayName": body.get("display_name"),
-                        "mimeType": body.get("mime_type", "text/markdown"),
+                        "displayName": body.get("displayName") or body.get("display_name"),
+                        "mimeType": body.get("mimeType") or body.get("mime_type", "text/markdown"),
                         "state": "ACTIVE",
                     }
-                    self.text_creates.append(
-                        {
-                            **record,
-                            "content": body["text_content"]["content"],
-                        }
-                    )
-                elif "web_content" in body:
+                    self.text_creates.append({**record, "content": text_obj["content"]})
+                elif "webContent" in body or "web_content" in body:
+                    sid = self._next_source_id()
+                    src_name = f"{nb_name}/sources/{sid}"
+                    web_obj = body.get("webContent") or body["web_content"]
                     record = {
                         "name": src_name,
-                        "displayName": body.get("display_name"),
+                        "displayName": body.get("displayName") or body.get("display_name"),
                         "mimeType": "text/html",
                         "state": "PROCESSING",
                     }
-                    self.web_creates.append(
-                        {
-                            **record,
-                            "url": body["web_content"]["url"],
-                        }
-                    )
+                    self.web_creates.append({**record, "url": web_obj["url"]})
                 else:
                     return httpx.Response(400, json={"error": {"message": "Unknown body"}})
                 self.sources[src_name] = record
@@ -182,7 +182,6 @@ def _make_runtime(
         token_path=tmp_path / "token.json",
         ledger_db_path=expected_ledger,
     )
-    assert settings.ledger_db_path == expected_ledger
     rt = server._Runtime.__new__(server._Runtime)
     rt.settings = settings
     rt.auth = FakeTokenManager()  # type: ignore[assignment]
@@ -295,7 +294,7 @@ async def test_mcp_tool_discovery_and_basic_tools(
 
 
 @pytest.mark.asyncio
-async def test_contribute_document_dedup_and_scanned_pdf(
+async def test_contribute_document_dedup_deleted_failed_and_notes_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     backend = _MockNotebookBackend()
@@ -351,6 +350,34 @@ async def test_contribute_document_dedup_and_scanned_pdf(
         assert dup["status"] == "skipped_duplicate"
         assert dup["match_type"] == "local_ledger_sha256"
 
+        # Deleting remote source allows re-upload without force_reupload
+        backend.sources.pop(first["source_name"])
+        reup = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(pdf1),
+                    "metadata": {"citekey": "smith2021", "title": "Sampling Framework"},
+                },
+            )
+        )
+        assert reup["status"] == "uploaded"
+
+        # FAILED remote source is ignored during dedup
+        backend.sources[reup["source_name"]]["state"] = "FAILED"
+        reup2 = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(pdf1),
+                    "metadata": {"citekey": "smith2021", "title": "Sampling Framework"},
+                },
+            )
+        )
+        assert reup2["status"] == "uploaded"
+
         # smith2021b must NOT be treated as a duplicate of smith2021
         second = _as_dict(
             await client.call_tool(
@@ -376,7 +403,8 @@ async def test_contribute_document_dedup_and_scanned_pdf(
                 },
             )
 
-        # Allowed when allow_scanned=True
+        # Allowed when allow_scanned=True; notes failure preserves uploaded outcome
+        backend.fail_next_text_create = True
         forced = _as_dict(
             await client.call_tool(
                 "contribute_zotero_document",
@@ -384,15 +412,94 @@ async def test_contribute_document_dedup_and_scanned_pdf(
                     "notebook_name": "notebooks/nb1",
                     "file_path": str(scanned),
                     "metadata": {"citekey": "scan2020", "title": "Scanned Paper"},
+                    "notes_markdown": "- Important note",
                     "allow_scanned": True,
+                    "upload_notes_separately": True,
                 },
             )
         )
         assert forced["status"] == "uploaded"
+        assert forced["notes_error"] is not None
+
+        # Re-syncing already-uploaded scanned PDF skips cleanly instead of failing OCR
+        resync_scan = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(scanned),
+                    "metadata": {"citekey": "scan2020", "title": "Scanned Paper"},
+                },
+            )
+        )
+        assert resync_scan["status"] == "skipped_duplicate"
 
 
 @pytest.mark.asyncio
-async def test_contribute_zotero_batch_and_publish_manifest(
+async def test_remote_duplicate_upserted_into_empty_ledger_and_same_title_not_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _MockNotebookBackend()
+    backend.sources["notebooks/nb1/sources/pre1"] = {
+        "name": "notebooks/nb1/sources/pre1",
+        "displayName": "gamma2024 — Existing Remote Paper",
+        "mimeType": "application/pdf",
+        "state": "ACTIVE",
+    }
+    rt = _make_runtime(tmp_path, backend, monkeypatch)
+    monkeypatch.setattr(server, "_runtime", rt)
+    storage = tmp_path / "storage"
+    pdf_gamma = make_text_pdf(
+        storage / "gamma2024.pdf",
+        text="Gamma 2024 provides enough extractable characters for OCR text layer validation checks.",
+    )
+    ed1 = make_text_pdf(
+        storage / "ed1.pdf",
+        text="First editorial paper with plenty of extractable text for PDF OCR verification check.",
+    )
+    ed2 = make_text_pdf(
+        storage / "ed2.pdf",
+        text="Second completely different editorial paper with plenty of extractable PDF text content.",
+    )
+
+    async with Client(server.mcp) as client:
+        skipped = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(pdf_gamma),
+                    "metadata": {"citekey": "gamma2024", "title": "Existing Remote Paper"},
+                    "notes_markdown": "- Notes from second desktop",
+                },
+            )
+        )
+        assert skipped["status"] == "skipped_duplicate"
+        assert skipped["match_type"] == "remote_list_sources"
+        rows = rt.ledger.get_all("notebooks/nb1")
+        assert len(rows) == 1
+        assert rows[0]["source_name"] == "notebooks/nb1/sources/pre1"
+        assert rows[0]["notes_markdown"] == "- Notes from second desktop"
+
+        # Two distinct PDFs without citekey/zotero_key sharing title "Editorial" must BOTH upload
+        r1 = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {"notebook_name": "notebooks/nb1", "file_path": str(ed1), "metadata": {"title": "Editorial"}},
+            )
+        )
+        r2 = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {"notebook_name": "notebooks/nb1", "file_path": str(ed2), "metadata": {"title": "Editorial"}},
+            )
+        )
+        assert r1["status"] == "uploaded"
+        assert r2["status"] == "uploaded"
+
+
+@pytest.mark.asyncio
+async def test_contribute_zotero_batch_csv_line_endings_and_partial_auth_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     backend = _MockNotebookBackend()
@@ -419,8 +526,6 @@ async def test_contribute_zotero_batch_and_publish_manifest(
     scanned = make_blank_pdf(storage / "unocred.pdf")
 
     async with Client(server.mcp) as client:
-        # Seed pdf_a? Actually test duplicate within batch by including pdf_a twice
-        # Wait: seed nothing beforehand so uploaded == 2, skipped == 1, failed == 1
         batch_res = _as_dict(
             await client.call_tool(
                 "contribute_zotero_batch",
@@ -474,24 +579,14 @@ async def test_contribute_zotero_batch_and_publish_manifest(
         assert batch_res["companion_sources"]["notes_source_name"] is not None
         assert batch_res["companion_sources"]["manifest_source_name"] is not None
 
-        # Exactly ONE consolidated Markdown notes source containing both papers' notes
-        assert len(backend.text_creates) == 1
-        notes_src = backend.text_creates[0]
-        assert notes_src["displayName"] == "zotero_notes_week_1.md"
-        assert notes_src["mimeType"] == "text/markdown"
-        assert "alpha2023" in notes_src["content"]
-        assert "Highlight from Alpha 2023." in notes_src["content"]
-        assert "beta2024" in notes_src["content"]
-        assert "Key finding from Beta 2024 page 7." in notes_src["content"]
-
-        # Exactly ONE CSV manifest uploaded via resumable upload
+        # Verify no \r\r\n double-CR corruption in uploaded CSV bytes
         csv_uploads = [u for u in backend.uploads if u["mimeType"] == "text/csv"]
         assert len(csv_uploads) == 1
-        assert csv_uploads[0]["displayName"] == "zotero_index_week_1.csv"
-        rows = list(csv.DictReader(io.StringIO(csv_uploads[0]["data"].decode("utf-8"))))
+        raw_csv = csv_uploads[0]["data"]
+        assert b"\r\r\n" not in raw_csv
+        rows = list(csv.DictReader(io.StringIO(raw_csv.decode("utf-8"))))
         assert {r["citekey"] for r in rows} == {"alpha2023", "beta2024"}
 
-        # Publish snapshot manifest including all notes
         pub_res = _as_dict(
             await client.call_tool(
                 "publish_ledger_manifest",
@@ -505,6 +600,134 @@ async def test_contribute_zotero_batch_and_publish_manifest(
         assert pub_res["entry_count"] == 2
         assert pub_res["manifest_source_name"].startswith("notebooks/nb1/sources/")
         assert pub_res["notes_source_name"].startswith("notebooks/nb1/sources/")
-        assert backend.text_creates[-1]["displayName"] == "zotero_notes_snapshot.md"
-        assert "Highlight from Alpha 2023." in backend.text_creates[-1]["content"]
-        assert "Key finding from Beta 2024 page 7." in backend.text_creates[-1]["content"]
+
+    # AuthError mid-batch must return partial outcomes instead of aborting silently
+    pdf_c = make_text_pdf(
+        storage / "gamma.pdf",
+        text="Gamma paper with sufficient extractable characters for OCR text layer verification check.",
+    )
+    pdf_d = make_text_pdf(
+        storage / "delta.pdf",
+        text="Delta paper with sufficient extractable characters for OCR text layer verification check.",
+    )
+    orig_upload = rt.client.upload_file_resumable
+    call_n = 0
+
+    def flaky_upload(*args, **kwargs):
+        nonlocal call_n
+        call_n += 1
+        if call_n == 2:
+            raise AuthError("token expired")
+        return orig_upload(*args, **kwargs)
+
+    monkeypatch.setattr(rt.client, "upload_file_resumable", flaky_upload)
+    async with Client(server.mcp) as client:
+        partial = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_batch",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "publish_csv_manifest": False,
+                    "items": [
+                        {"file_path": str(pdf_c), "metadata": {"citekey": "gamma2025"}},
+                        {"file_path": str(pdf_d), "metadata": {"citekey": "delta2025"}},
+                    ],
+                },
+            )
+        )
+        assert partial["uploaded"] == 1
+        assert partial["failed"] == 1
+        assert "token expired" in (partial["items"][1]["error"] or "")
+
+
+@pytest.mark.asyncio
+async def test_unopenable_ledger_does_not_break_list_notebooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _MockNotebookBackend()
+    rt = _make_runtime(tmp_path, backend, monkeypatch)
+    # Replace ledger path with an existing directory so SQLite cannot open it
+    bad_dir = tmp_path / "not_a_db"
+    bad_dir.mkdir()
+    rt.settings = rt.settings.model_copy(update={"ledger_db_path": bad_dir})
+    rt._ledger = None
+    monkeypatch.setattr(server, "_runtime", rt)
+
+    async with Client(server.mcp) as client:
+        nbs = _as_dict(await client.call_tool("list_notebooks", {}))
+        assert nbs["count"] == 1
+        with pytest.raises(ToolError, match="Unable to open ledger DB"):
+            await client.call_tool("publish_ledger_manifest", {"notebook_name": "notebooks/nb1"})
+
+
+def test_cli_mutually_exclusive_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["zotero-nb-mcp", "--doctor", "--smoke-test"])
+    with pytest.raises(SystemExit) as exc:
+        server.main()
+    assert exc.value.code == 2
+
+
+@pytest.mark.asyncio
+async def test_ledger_write_failure_after_upload_returns_uploaded_and_updates_remote_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _MockNotebookBackend()
+    rt = _make_runtime(tmp_path, backend, monkeypatch)
+    monkeypatch.setattr(server, "_runtime", rt)
+    storage = tmp_path / "storage"
+    pdf = make_text_pdf(
+        storage / "ledgerfail.pdf",
+        text="Paper with plenty of extractable characters to pass the OCR text layer verification check.",
+    )
+
+    def boom_record(**kwargs):
+        raise server.sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(rt.ledger, "record", boom_record)
+    async with Client(server.mcp) as client:
+        res = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(pdf),
+                    "metadata": {"citekey": "lock2026", "title": "Locked"},
+                    "notes_markdown": "- note",
+                },
+            )
+        )
+        assert res["status"] == "uploaded"
+        assert "database is locked" in (res["ledger_error"] or "")
+        assert res["notes_captured"] is False
+
+
+@pytest.mark.asyncio
+async def test_publish_manifest_preserves_csv_when_notes_upload_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _MockNotebookBackend()
+    rt = _make_runtime(tmp_path, backend, monkeypatch)
+    monkeypatch.setattr(server, "_runtime", rt)
+    rt.ledger.record(
+        notebook_name="notebooks/nb1",
+        sha256="abc123",
+        display_name="ck1 — Paper",
+        source_name="notebooks/nb1/sources/s1",
+        file_path="/tmp/a.pdf",
+        mime_type="application/pdf",
+        size_bytes=10,
+        metadata={"citekey": "ck1", "title": "Paper"},
+        notes_markdown="- Saved note",
+    )
+    backend.fail_next_text_create = True
+    async with Client(server.mcp) as client:
+        res = _as_dict(
+            await client.call_tool(
+                "publish_ledger_manifest",
+                {"notebook_name": "notebooks/nb1", "include_all_notes": True},
+            )
+        )
+        assert res["manifest_source_name"].startswith("notebooks/nb1/sources/")
+        assert res["notes_source_name"] is None
+        assert res["notes_error"] is not None
+

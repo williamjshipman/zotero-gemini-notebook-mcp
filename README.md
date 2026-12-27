@@ -96,7 +96,7 @@ gemini extensions install https://github.com/williamjshipman/zotero-gemini-noteb
 
 ## First-Time Setup & Auth
 
-All installed plugin hosts automatically read persistent user settings from `~/.config/zotero-nb-mcp/.env` (overridden by a workspace `.env` or process environment variables). Empty values injected by optional plugin `userConfig` dialogs are ignored via `env_ignore_empty=True`.
+All installed plugin hosts automatically read persistent user settings from `~/.config/zotero-nb-mcp/.env` (overridden only by explicit process environment variables; workspace `.env` files are intentionally ignored for both `ZOTERO_NB_*` and `FASTMCP_*` settings via `FASTMCP_ENV_FILE=os.devnull`, and the server enforces `transport="stdio"`). Empty values injected by optional plugin `userConfig` dialogs are ignored via `env_ignore_empty=True`. Local file uploads fail closed until `ZOTERO_NB_ALLOWED_ROOTS` is set.
 
 1. **Run secret-free diagnostics** (auto-detects Zotero `storage` / linked attachments from `prefs.js`):
 
@@ -126,7 +126,7 @@ All installed plugin hosts automatically read persistent user settings from `~/.
      ```bash
      gcloud services enable notebook.googleapis.com
      gcloud auth application-default login \
-       --scopes="https://www.googleapis.com/auth/notebook"
+       --scopes="https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/notebook"
      ```
 
 4. **Verify live API access:**
@@ -142,7 +142,7 @@ All installed plugin hosts automatically read persistent user settings from `~/.
 | `ZOTERO_NB_ALLOWED_ROOTS` | — | `()` (unset) | `:`-separated (Linux/macOS) or `;`-separated (Windows) absolute directories allowed for file reads. Point at your Zotero `storage` directory. |
 | `ZOTERO_NB_TOKEN_PATH` | — | `~/.config/zotero-nb-mcp/token.json` | Path to the saved OAuth 2.0 user token JSON. |
 | `ZOTERO_NB_CLIENT_SECRET` | `ZOTERO_NB_CLIENT_SECRET_PATH` | `None` | Path to the Google OAuth Desktop `client_secret.json` used by `--auth`. |
-| `ZOTERO_NB_GCP_PROJECT` | `GOOGLE_CLOUD_PROJECT` | `None` | GCP project ID sent in `x-goog-user-project`. |
+| `ZOTERO_NB_GCP_PROJECT` | — | `None` | GCP project ID sent in `x-goog-user-project`. (When using ADC and unset, falls back to ADC quota project / `GOOGLE_CLOUD_PROJECT`.) |
 | `ZOTERO_NB_LEDGER_DB` | `ZOTERO_NB_LEDGER_DB_PATH` | `~/.cache/zotero-nb-mcp/ledger.db` | SQLite database path for SHA-256/citekey deduplication, metadata export, and notes bundling. |
 | `ZOTERO_NB_MAX_WRITES_PER_MIN` | `ZOTERO_NB_MAX_WRITES_PER_MINUTE` | `18` | Sliding-window cap (`1–20`) on write requests per minute. |
 | `ZOTERO_NB_PDF_CHECK_PAGES` | — | `5` | Number of leading PDF pages checked for an extractable OCR text layer (`1–50`). |
@@ -162,7 +162,7 @@ All installed plugin hosts automatically read persistent user settings from `~/.
 3. `list_notebook_sources` — List existing sources in a notebook so agents can diff before uploading.
 4. `get_source_status` — Check processing state (`PROCESSING`, `ACTIVE`, `FAILED`) for a source.
 5. `contribute_zotero_document` — Upload a single local document by path (up to 200 MiB) with path sandboxing, OCR text-layer check, SHA-256/citekey/remote dedup, optional separate notes upload, and optional `wait_for_active` polling.
-6. `contribute_zotero_batch` — Ingest a batch of local Zotero items in one call, consolidating all captured notes into one Markdown source and metadata into one CSV manifest.
+6. `contribute_zotero_batch` — Ingest a batch of local Zotero items in one call, consolidating this batch's notes into one Markdown source and one full-ledger CSV manifest snapshot per batch (pass `publish_csv_manifest=false` to publish once via `publish_ledger_manifest`).
 7. `publish_ledger_manifest` — Upload a consolidated bibliography CSV (and optional full notes snapshot) from the local SQLite ledger.
 8. `upload_url_or_markdown` — Add a web/PDF/YouTube URL, inline Markdown string, or local Markdown file via `CreateSource`.
 

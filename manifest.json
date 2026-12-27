@@ -81,10 +81,10 @@
   ],
   "user_config": {
     "allowed_roots": {
-      "type": "directory",
-      "title": "Zotero Storage Directory",
-      "description": "Directory allowed for local file uploads (e.g., ~/Zotero/storage). Leave empty to use ~/.config/zotero-nb-mcp/.env.",
-      "default": "${HOME}/Zotero/storage",
+      "type": "string",
+      "title": "Zotero Allowed Roots",
+      "description": "Absolute Zotero storage/attachment directory paths (colon-separated on Linux/macOS, semicolon-separated on Windows). Leave empty to use ~/.config/zotero-nb-mcp/.env.",
+      "default": "",
       "required": false
     },
     "gcp_project_id": {
