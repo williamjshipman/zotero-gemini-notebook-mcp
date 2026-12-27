@@ -229,6 +229,13 @@ async def test_mcp_tool_discovery_and_basic_tools(
             "upload_url_or_markdown",
         }
 
+        assert server.mcp.instructions and "Zotero Notebook Bridge" in server.mcp.instructions
+        prompts = await client.list_prompts()
+        prompt_names = {p.name for p in prompts}
+        assert {"zotero_notebook_sync", "zotero_notebook_setup"}.issubset(prompt_names)
+        sync_prompt = await client.get_prompt("zotero_notebook_sync")
+        assert sync_prompt.messages and "contribute_zotero_batch" in str(sync_prompt.messages[0].content)
+
         nbs = _as_dict(await client.call_tool("list_notebooks", {}))
         assert nbs["count"] == 1
         assert nbs["notebooks"][0]["name"] == "notebooks/nb1"

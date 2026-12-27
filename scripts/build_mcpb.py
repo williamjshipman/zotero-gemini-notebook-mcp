@@ -25,6 +25,9 @@ STATIC_FILES = (
     "README.md",
     "LICENSE",
     "assets/icon.png",
+    "rules/AGENTS.md",
+    "skills/zotero-notebook-setup/SKILL.md",
+    "skills/zotero-notebook-sync/SKILL.md",
 )
 
 

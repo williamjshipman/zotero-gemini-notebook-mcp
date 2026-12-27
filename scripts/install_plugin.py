@@ -12,16 +12,21 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 PLUGIN_NAME = "zotero-gemini-notebook"
 MARKETPLACE_NAME = "zotero-notebook-plugins"
+CODEX_MARKETPLACE_NAME = "local-plugins"
+SKILL_NAMES = ("zotero-notebook-setup", "zotero-notebook-sync")
+FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 TARGETS = (
     "all",
     "antigravity",
@@ -412,20 +417,99 @@ def _update_env_file(
         print(f"  {key}={val}")
 
 
-def _install_codex(repo_root: Path, home: Path, dry_run: bool) -> None:
+CliRunner = Callable[[list[str]], subprocess.CompletedProcess[str]]
+
+
+def _default_cli_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _install_skills(repo_root: Path, skills_dest: Path, dry_run: bool) -> None:
+    """Copy bundled skill folders into skills_dest without touching unrelated skills."""
+    src_skills_dir = repo_root / "skills"
+    if not src_skills_dir.is_dir():
+        return
+    for skill_name in SKILL_NAMES:
+        src = src_skills_dir / skill_name
+        if not src.is_dir():
+            continue
+        dest = skills_dest / skill_name
+        _copy_plugin(src, dest, dry_run)
+
+
+def _export_skill_zips(repo_root: Path, out_dir: Path, dry_run: bool) -> list[Path]:
+    """Build deterministic ready-to-upload .zip archives for Claude Desktop Chat UI."""
+    src_skills_dir = repo_root / "skills"
+    if not src_skills_dir.is_dir():
+        return []
+    built: list[Path] = []
+    for skill_name in SKILL_NAMES:
+        skill_dir = src_skills_dir / skill_name
+        if not skill_dir.is_dir():
+            continue
+        zip_path = out_dir / f"{skill_name}.zip"
+        if dry_run:
+            print(f"[dry-run] Would export skill archive {zip_path}")
+            built.append(zip_path)
+            continue
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(
+            zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+        ) as zf:
+            for file_path in sorted(skill_dir.rglob("*")):
+                if not file_path.is_file() or "__pycache__" in file_path.parts:
+                    continue
+                arcname = f"{skill_name}/{file_path.relative_to(skill_dir).as_posix()}"
+                info = zipfile.ZipInfo(filename=arcname, date_time=FIXED_ZIP_TIME)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                zf.writestr(info, file_path.read_bytes())
+        built.append(zip_path)
+        print(f"Exported Claude Desktop skill archive: {zip_path}")
+    return built
+
+
+def _codex_mcp_registered(
+    codex_exe: str, plugin_dest: Path, cli_runner: CliRunner
+) -> bool:
+    check = cli_runner([codex_exe, "mcp", "get", PLUGIN_NAME])
+    if check.returncode != 0:
+        return False
+    combined = f"{check.stdout}\n{check.stderr}"
+    # Ensure it does not contain an unexpanded placeholder or wrong project path.
+    if "${PLUGIN_ROOT}" in combined or "${CURSOR_PLUGIN_ROOT}" in combined:
+        return False
+    return str(plugin_dest).lower() in combined.lower() or "zotero-nb-mcp" in combined
+
+
+def _install_codex(
+    repo_root: Path,
+    home: Path,
+    dry_run: bool,
+    *,
+    run_host_clis: bool,
+    cli_runner: CliRunner,
+) -> None:
     plugin_dest = home / ".codex" / "plugins" / PLUGIN_NAME
     _copy_plugin(repo_root, plugin_dest, dry_run)
+    _install_skills(repo_root, home / ".agents" / "skills", dry_run)
 
     marketplace_path = home / ".agents" / "plugins" / "marketplace.json"
     if marketplace_path.is_file():
         data = _read_json_object(marketplace_path)
     else:
         data = {
-            "name": "local-plugins",
+            "name": CODEX_MARKETPLACE_NAME,
             "interface": {"displayName": "Local Plugins"},
             "plugins": [],
         }
 
+    marketplace_name = str(data.get("name") or CODEX_MARKETPLACE_NAME)
     plugins = data.setdefault("plugins", [])
     if not isinstance(plugins, list):
         raise RuntimeError(
@@ -448,6 +532,107 @@ def _install_codex(repo_root: Path, home: Path, dry_run: bool) -> None:
 
     _backup_file(marketplace_path, dry_run)
     _write_json(marketplace_path, data, dry_run)
+
+    selector = f"{PLUGIN_NAME}@{marketplace_name}"
+    codex_exe = shutil.which("codex")
+    if dry_run:
+        print(f"[dry-run] Would run: codex plugin add {selector}")
+        return
+    if not run_host_clis or not codex_exe:
+        print(
+            f"Codex: run `codex plugin add {selector}` to activate the plugin "
+            "(codex CLI not invoked)."
+        )
+        return
+
+    add_res = cli_runner([codex_exe, "plugin", "add", selector])
+    if add_res.returncode == 0:
+        print(f"Activated Codex plugin {selector}")
+    else:
+        combined = f"{add_res.stdout}\n{add_res.stderr}".strip()
+        if "already installed" in combined.lower():
+            print(f"Codex plugin {selector} is already installed.")
+        else:
+            print(
+                f"Warning: `codex plugin add {selector}` returned {add_res.returncode}: {combined}",
+                file=sys.stderr,
+            )
+
+    if not _codex_mcp_registered(codex_exe, plugin_dest, cli_runner):
+        uv_cmd = shutil.which("uv") or "uv"
+        cli_runner([codex_exe, "mcp", "remove", PLUGIN_NAME])
+        mcp_res = cli_runner(
+            [
+                codex_exe,
+                "mcp",
+                "add",
+                PLUGIN_NAME,
+                "--",
+                uv_cmd,
+                "run",
+                "--quiet",
+                "--frozen",
+                "--no-dev",
+                "--project",
+                str(plugin_dest),
+                "zotero-nb-mcp",
+            ]
+        )
+        if mcp_res.returncode == 0:
+            print(f"Registered MCP server {PLUGIN_NAME} in Codex config.")
+        else:
+            combined = f"{mcp_res.stdout}\n{mcp_res.stderr}".strip()
+            raise RuntimeError(
+                f"`codex mcp add {PLUGIN_NAME}` failed ({mcp_res.returncode}): {combined}"
+            )
+
+
+def _install_claude_code(
+    repo_root: Path,
+    home: Path,
+    dry_run: bool,
+    *,
+    run_host_clis: bool,
+    cli_runner: CliRunner,
+) -> None:
+    _install_skills(repo_root, home / ".claude" / "skills", dry_run)
+    selector = f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"
+    claude_exe = shutil.which("claude")
+    if dry_run:
+        print(f'[dry-run] Would run: claude plugin marketplace add "{repo_root}"')
+        print(f"[dry-run] Would run: claude plugin install {selector}")
+        return
+    if not run_host_clis or not claude_exe:
+        print(
+            "Claude Code: register via CLI:\n"
+            f'  claude plugin marketplace add "{repo_root}"\n'
+            f"  claude plugin install {selector}"
+        )
+        return
+
+    mp_res = cli_runner([claude_exe, "plugin", "marketplace", "add", str(repo_root)])
+    if mp_res.returncode != 0:
+        combined = f"{mp_res.stdout}\n{mp_res.stderr}".strip()
+        if "already" not in combined.lower():
+            print(
+                f"Warning: `claude plugin marketplace add` returned {mp_res.returncode}: {combined}",
+                file=sys.stderr,
+            )
+
+    inst_res = cli_runner([claude_exe, "plugin", "install", selector])
+    if inst_res.returncode == 0:
+        print(f"Installed/enabled Claude Code plugin {selector}")
+        return
+    combined = f"{inst_res.stdout}\n{inst_res.stderr}".strip()
+    if "already" in combined.lower():
+        upd_res = cli_runner([claude_exe, "plugin", "update", selector])
+        if upd_res.returncode == 0:
+            print(f"Updated Claude Code plugin {selector}")
+            return
+        combined = f"{upd_res.stdout}\n{upd_res.stderr}".strip()
+    raise RuntimeError(
+        f"`claude plugin install {selector}` failed ({inst_res.returncode}): {combined}"
+    )
 
 
 def _install_claude_desktop(
@@ -511,9 +696,11 @@ def _install_claude_desktop(
 
     _backup_file(cfg_path, dry_run)
     _write_json(cfg_path, data, dry_run)
+    _install_skills(repo_root, home / ".claude" / "skills", dry_run)
+    _export_skill_zips(repo_root, repo_root / "dist" / "skills", dry_run)
     print(
-        "Tip: For one-click Claude Desktop installation, run "
-        "`python scripts/build_mcpb.py` and open the generated .mcpb archive."
+        "Note: Guardrails and both skills are also exposed automatically as MCP "
+        "instructions and prompts inside Claude Desktop."
     )
 
 
@@ -526,9 +713,14 @@ def install_targets(
     gcp_project: str | None = None,
     dry_run: bool = False,
     use_env_appdata: bool = False,
+    run_host_clis: bool | None = None,
+    _cli_runner: CliRunner | None = None,
 ) -> None:
     repo_root = repo_root.resolve()
     home = home.expanduser().resolve()
+    if run_host_clis is None:
+        run_host_clis = home == Path.home().resolve()
+    runner = _cli_runner or _default_cli_runner
     selected = (
         ["env", "antigravity", "claude-code", "claude-desktop", "codex", "cursor", "gemini-cli"]
         if "all" in targets
@@ -551,7 +743,13 @@ def install_targets(
             elif target == "cursor":
                 _copy_plugin(repo_root, home / ".cursor" / "plugins" / "local" / PLUGIN_NAME, dry_run)
             elif target == "codex":
-                _install_codex(repo_root, home, dry_run)
+                _install_codex(
+                    repo_root,
+                    home,
+                    dry_run,
+                    run_host_clis=run_host_clis,
+                    cli_runner=runner,
+                )
             elif target == "claude-desktop":
                 _install_claude_desktop(
                     repo_root,
@@ -562,10 +760,12 @@ def install_targets(
                     dry_run=dry_run,
                 )
             elif target == "claude-code":
-                print(
-                    "Claude Code: register via CLI (avoids touching internal plugin cache):\n"
-                    f'  claude plugin marketplace add "{repo_root}"\n'
-                    f"  claude plugin install {PLUGIN_NAME}@{MARKETPLACE_NAME}"
+                _install_claude_code(
+                    repo_root,
+                    home,
+                    dry_run,
+                    run_host_clis=run_host_clis,
+                    cli_runner=runner,
                 )
             elif target == "gemini-cli":
                 _copy_plugin(repo_root, home / ".gemini" / "extensions" / PLUGIN_NAME, dry_run)

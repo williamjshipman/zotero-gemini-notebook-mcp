@@ -291,6 +291,9 @@ def test_build_mcpb_archive_contents(tmp_path: Path) -> None:
             "README.md",
             "LICENSE",
             "assets/icon.png",
+            "rules/AGENTS.md",
+            "skills/zotero-notebook-setup/SKILL.md",
+            "skills/zotero-notebook-sync/SKILL.md",
             "src/zotero_nb_mcp/server.py",
             "src/zotero_nb_mcp/doctor.py",
         }.issubset(names)
@@ -437,6 +440,70 @@ def test_installer_preserves_old_backup_on_failed_rollback(
     assert len(backups) == 1
     assert (backups[0] / "marker.txt").read_text(encoding="utf-8") == "original"
     assert (backups[0] / ".env").read_text(encoding="utf-8") == "KEY=KEEP"
+
+
+def test_installer_copies_skills_exports_zips_and_runs_host_clis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_script("install_plugin", "scripts/install_plugin.py")
+    fake_home = tmp_path / "home"
+    # Pre-populate an unrelated skill to ensure installer never removes it
+    keep_claude = fake_home / ".claude" / "skills" / "my-other-skill"
+    keep_claude.mkdir(parents=True)
+    (keep_claude / "SKILL.md").write_text("# Keep me\n", encoding="utf-8")
+    keep_agents = fake_home / ".agents" / "skills" / "my-other-skill"
+    keep_agents.mkdir(parents=True)
+    (keep_agents / "SKILL.md").write_text("# Keep me\n", encoding="utf-8")
+
+    # 1. Default run_host_clis=None must NOT invoke CLIs for non-real fake_home
+    calls: list[list[str]] = []
+
+    def fake_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if len(cmd) >= 3 and cmd[1:3] == ["mcp", "get"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not found")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(mod.shutil, "which", lambda name: f"/bin/{name}")
+    mod.install_targets(
+        REPO_ROOT,
+        fake_home,
+        ["codex", "claude-code", "claude-desktop"],
+        dry_run=False,
+        _cli_runner=fake_runner,
+    )
+    assert calls == []
+    assert (keep_claude / "SKILL.md").is_file()
+    assert (keep_agents / "SKILL.md").is_file()
+    for skill in ("zotero-notebook-setup", "zotero-notebook-sync"):
+        assert (fake_home / ".claude" / "skills" / skill / "SKILL.md").is_file()
+        assert (fake_home / ".agents" / "skills" / skill / "SKILL.md").is_file()
+
+    # 2. Verify exported skill zip structure in an isolated temp dir
+    zip_out = tmp_path / "skill_zips"
+    zips = mod._export_skill_zips(REPO_ROOT, zip_out, dry_run=False)
+    assert {z.name for z in zips} == {
+        "zotero-notebook-setup.zip",
+        "zotero-notebook-sync.zip",
+    }
+    for zp in zips:
+        with zipfile.ZipFile(zp, "r") as zf:
+            skill_name = zp.stem
+            assert f"{skill_name}/SKILL.md" in zf.namelist()
+
+    # 3. With run_host_clis=True, Codex activates plugin + registers MCP fallback; Claude Code installs plugin
+    mod.install_targets(
+        REPO_ROOT,
+        fake_home,
+        ["codex", "claude-code"],
+        dry_run=False,
+        run_host_clis=True,
+        _cli_runner=fake_runner,
+    )
+    assert any(c[:4] == ["/bin/codex", "plugin", "add", "zotero-gemini-notebook@local-plugins"] for c in calls)
+    assert any(c[:4] == ["/bin/codex", "mcp", "add", "zotero-gemini-notebook"] for c in calls)
+    assert any(c[:4] == ["/bin/claude", "plugin", "marketplace", "add"] for c in calls)
+    assert any(c[:4] == ["/bin/claude", "plugin", "install", "zotero-gemini-notebook@zotero-notebook-plugins"] for c in calls)
 
 
 def test_doctor_discovery_and_no_secret_leak(tmp_path: Path) -> None:

@@ -76,7 +76,63 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("zotero_nb_mcp")
 
-mcp = FastMCP("zotero-gemini-notebook", mask_error_details=True)
+_FALLBACK_INSTRUCTIONS = """# Zotero Notebook Bridge Guardrails
+
+- Always pass absolute local file paths to the `zotero-gemini-notebook` MCP tools instead of reading PDFs or large binary files into model context.
+- Call `list_notebook_sources` before uploading to avoid redundant transfers and inspect existing citekeys.
+- Prefer `contribute_zotero_batch` when ingesting 2 or more local documents so each batch's notes consolidate into one Markdown source and emit one full-ledger CSV manifest snapshot per batch (use `publish_csv_manifest=false` when you want to publish a snapshot later via `publish_ledger_manifest`).
+- Require explicit user confirmation before setting `allow_scanned=true` on PDFs rejected for lacking an OCR text layer.
+- Never read, print, paste, commit, or upload OAuth tokens (`token.json`), `client_secret*.json`, or `.env` files.
+"""
+
+_FALLBACK_SYNC_SKILL = """# Zotero Notebook Sync
+
+1. Call `list_notebooks` (create via `create_notebook` only when needed).
+2. Call `list_notebook_sources(notebook_name="notebooks/...", force_refresh=True)` to diff existing sources.
+3. For 2+ local files, use `contribute_zotero_batch`; for 1 file, use `contribute_zotero_document`; for URLs/notes, use `upload_url_or_markdown`.
+4. Populate rich `ZoteroMetadata` (`citekey`, `zotero_key`, `title`, `authors`, `year`, `venue`, `doi`, `url`, `collections`, `tags`).
+5. Never pass `allow_scanned=true` without explicit user confirmation.
+6. Use `get_source_status` to poll processing state and `publish_ledger_manifest` to publish consolidated CSV/notes snapshots.
+"""
+
+_FALLBACK_SETUP_SKILL = """# Zotero Notebook Setup
+
+1. Run `uv run --quiet --frozen --no-dev --project "<PLUGIN_ROOT>" zotero-nb-mcp --doctor`.
+2. Save `ZOTERO_NB_ALLOWED_ROOTS`, `ZOTERO_NB_TOKEN_PATH`, and optional `ZOTERO_NB_GCP_PROJECT` to `~/.config/zotero-nb-mcp/.env` (mode 0600 on macOS/Linux).
+3. Authenticate with `zotero-nb-mcp --auth` (Desktop OAuth) or `gcloud auth application-default login --scopes="https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/notebook"`.
+4. Verify with `uv run --quiet --frozen --no-dev --project "<PLUGIN_ROOT>" zotero-nb-mcp --smoke-test`.
+"""
+
+
+def _load_bundled_doc(rel_path: str, fallback: str) -> str:
+    candidate = Path(__file__).resolve().parents[2] / rel_path
+    try:
+        if candidate.is_file():
+            text = candidate.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+    except OSError:
+        pass
+    return fallback.strip()
+
+
+mcp = FastMCP(
+    "zotero-gemini-notebook",
+    instructions=_load_bundled_doc("rules/AGENTS.md", _FALLBACK_INSTRUCTIONS),
+    mask_error_details=True,
+)
+
+
+@mcp.prompt(name="zotero_notebook_sync")
+def prompt_zotero_notebook_sync() -> str:
+    """Workflow guide for syncing local Zotero papers, metadata, and notes into Gemini Notebook."""
+    return _load_bundled_doc("skills/zotero-notebook-sync/SKILL.md", _FALLBACK_SYNC_SKILL)
+
+
+@mcp.prompt(name="zotero_notebook_setup")
+def prompt_zotero_notebook_setup() -> str:
+    """Setup, OAuth authentication, and troubleshooting guide for Zotero Notebook Bridge."""
+    return _load_bundled_doc("skills/zotero-notebook-setup/SKILL.md", _FALLBACK_SETUP_SKILL)
 
 _SHORT_TOOL_DEADLINE_S = 52.0
 _LONG_TOOL_DEADLINE_S = 270.0

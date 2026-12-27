@@ -23,7 +23,7 @@ Plus shared **Agent Skills** (`skills/zotero-notebook-sync/`, `skills/zotero-not
 
 ### Option 1: Universal Installer (all detected agents)
 
-Preview first, then install (backs up existing configs to `.bak` and preserves all existing MCP servers and marketplace entries):
+Preview first, then install (writes `~/.config/zotero-nb-mcp/.env` if missing, backs up existing configs to `.bak`, copies skills into `~/.claude/skills` and `~/.agents/skills`, exports Claude Desktop skill `.zip` archives into `dist/skills/`, and activates Codex & Claude Code plugins/MCP automatically when their CLIs are on `PATH`):
 
 ```bash
 python3 scripts/install_plugin.py --target all --dry-run
@@ -58,19 +58,24 @@ claude plugin install zotero-gemini-notebook@zotero-notebook-plugins
 claude --plugin-dir /ABS/PATH/TO/zotero-gemini-notebook-mcp
 ```
 
-### OpenAI Codex / ChatGPT Desktop
+### OpenAI Codex (CLI / Desktop)
+
+`scripts/install_plugin.py --target codex` copies the plugin and skills, updates `~/.agents/plugins/marketplace.json`, runs `codex plugin add zotero-gemini-notebook@local-plugins`, and registers the MCP server directly via `codex mcp add` if needed. To register manually from a repo or GitHub:
 
 ```bash
 codex plugin marketplace add /ABS/PATH/TO/zotero-gemini-notebook-mcp
+codex plugin add zotero-gemini-notebook@zotero-notebook-plugins
 # Or from GitHub once published:
 codex plugin marketplace add williamjshipman/zotero-gemini-notebook-mcp
 ```
 
-Restart the ChatGPT desktop app and enable `zotero-gemini-notebook` under **Plugins**.
+Note: Local `stdio` MCP servers and `.agents/plugins` plugins are loaded by **Codex** (CLI / Desktop app). The consumer ChatGPT Desktop app does not load local `stdio` MCP servers.
 
-### Claude Desktop (`.mcpb` one-click bundle)
+### Claude Desktop (`.mcpb` one-click bundle & MCP Prompts)
 
-Build the deterministic MCPB v0.4 bundle (uses `server.type = "uv"`, no vendored wheels):
+The MCP server exposes `rules/AGENTS.md` automatically via MCP `instructions`, and exposes both skills (`zotero_notebook_sync`, `zotero_notebook_setup`) natively as **MCP prompts**. `install_plugin.py --target claude-desktop` also installs both skills to `~/.claude/skills/` and exports uploadable `.zip` archives to `dist/skills/` if you want them in Claude Desktop's **Customize → Skills** UI.
+
+To build the deterministic MCPB v0.4 bundle (uses `server.type = "uv"`, no vendored wheels):
 
 ```bash
 python3 scripts/build_mcpb.py
