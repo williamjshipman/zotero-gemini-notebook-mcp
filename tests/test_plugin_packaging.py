@@ -747,10 +747,166 @@ def test_github_workflows_valid() -> None:
     assert "v*.*.*" in rel_on["push"]["tags"]
     assert rel["permissions"] == {"contents": "read"}
     assert {"verify", "build", "publish"} == set(rel["jobs"].keys())
-    assert rel["jobs"]["publish"]["permissions"] == {"contents": "write"}
-    assert "gh release create" in json.dumps(rel["jobs"]["publish"])
+    publish_job = rel["jobs"]["publish"]
+    assert publish_job["permissions"] == {"contents": "write"}
+    assert "inputs.dry_run" in publish_job["if"]
+    publish_dump = json.dumps(publish_job)
+    assert "gh release create" in publish_dump
+    assert "GH_REPO" in publish_dump and "--repo" in publish_dump
 
     dep = yaml.safe_load((REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
     assert dep["version"] == 2
     ecosystems = {u["package-ecosystem"] for u in dep["updates"]}
     assert ecosystems == {"github-actions", "uv"}
+
+
+def test_installer_env_quoting_bom_cli_and_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_script("install_plugin", "scripts/install_plugin.py")
+
+    # Finding 16: path containing ` #` round-trips cleanly through Settings
+    fake_home = tmp_path / "home"
+    hash_dir = fake_home / "My #1 papers" / "storage"
+    hash_dir.mkdir(parents=True)
+    mod.install_targets(
+        REPO_ROOT,
+        fake_home,
+        ["env"],
+        allowed_roots=str(hash_dir),
+        dry_run=False,
+    )
+    env_file = fake_home / ".config" / "zotero-nb-mcp" / ".env"
+    loaded = Settings(_env_file=env_file)
+    assert loaded.allowed_roots == (hash_dir.resolve(),)
+
+    # Finding 22: UTF-8 BOM .env does not duplicate ZOTERO_NB_ALLOWED_ROOTS
+    custom_dir = fake_home / "custom_papers"
+    custom_dir.mkdir()
+    default_storage = fake_home / "Zotero" / "storage"
+    default_storage.mkdir(parents=True)
+    env_file.write_bytes(f"\ufeffZOTERO_NB_ALLOWED_ROOTS={custom_dir}\n".encode())
+    mod.install_targets(REPO_ROOT, fake_home, ["env"], dry_run=False)
+    env_lines = [
+        line
+        for line in env_file.read_text(encoding="utf-8-sig").splitlines()
+        if "ZOTERO_NB_ALLOWED_ROOTS" in line
+    ]
+    assert len(env_lines) == 1
+    assert Settings(_env_file=env_file).allowed_roots == (custom_dir.resolve(),)
+
+    # Finding 20: --allowed-roots / --gcp-project with non-env target (cursor) writes .env
+    cursor_home = tmp_path / "cursor_home"
+    cursor_home.mkdir()
+    mod.install_targets(
+        REPO_ROOT,
+        cursor_home,
+        ["cursor"],
+        allowed_roots=str(custom_dir),
+        gcp_project="my-cursor-proj",
+        dry_run=False,
+    )
+    cursor_env = cursor_home / ".config" / "zotero-nb-mcp" / ".env"
+    assert cursor_env.is_file()
+    cs = Settings(_env_file=cursor_env)
+    assert cs.allowed_roots == (custom_dir.resolve(),)
+    assert cs.gcp_project_id == "my-cursor-proj"
+
+    # Finding 19: stale Codex registration with wrong --project is replaced
+    codex_home = tmp_path / "codex_home"
+    plugin_dest = codex_home / ".codex" / "plugins" / "zotero-gemini-notebook"
+    cache_dest = codex_home / ".codex" / "plugins" / "cache" / "local-plugins" / "zotero"
+    calls: list[list[str]] = []
+
+    def make_runner(get_stdout: str):
+        def _runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if len(cmd) >= 3 and cmd[1:3] == ["mcp", "get"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=get_stdout, stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        return _runner
+
+    assert (
+        mod._codex_mcp_registered(
+            "codex",
+            plugin_dest,
+            codex_home,
+            make_runner('command: uv\nargs: run --project "/old/deleted/checkout" zotero-nb-mcp\n'),
+        )
+        is False
+    )
+    assert (
+        mod._codex_mcp_registered(
+            "codex",
+            plugin_dest,
+            codex_home,
+            make_runner(f'["--project", "{plugin_dest.as_posix()}", "zotero-nb-mcp"]'),
+        )
+        is True
+    )
+    assert (
+        mod._codex_mcp_registered(
+            "codex",
+            plugin_dest,
+            codex_home,
+            make_runner(f"command: uv --project {cache_dest} zotero-nb-mcp"),
+        )
+        is True
+    )
+    monkeypatch.setattr(mod.shutil, "which", lambda name: f"/bin/{name}")
+    mod.install_targets(
+        REPO_ROOT,
+        codex_home,
+        ["codex"],
+        dry_run=False,
+        run_host_clis=True,
+        _cli_runner=make_runner("command: uv run --project /old/deleted/checkout zotero-nb-mcp"),
+    )
+    assert any(c[:4] == ["/bin/codex", "mcp", "remove", "zotero-gemini-notebook"] for c in calls)
+    assert any(c[:4] == ["/bin/codex", "mcp", "add", "zotero-gemini-notebook"] for c in calls)
+
+    # Finding 21: _default_cli_runner decodes UTF-8 non-cp1252 output without returning None
+    utf8_res = mod._default_cli_runner(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write('already installed \\u276f\\n'.encode('utf-8'))",
+        ]
+    )
+    assert utf8_res.stdout is not None
+    assert "already installed" in utf8_res.stdout
+
+    # Finding 18: --doctor and installer handle non-cp1252 unicode paths when piped
+    uni_home = tmp_path / "文献_home"
+    uni_storage = uni_home / "Zotero" / "storage"
+    uni_storage.mkdir(parents=True)
+    sub_env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    inst_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "install_plugin.py"),
+            "--home",
+            str(uni_home),
+            "--target",
+            "env",
+        ],
+        env=sub_env,
+        capture_output=True,
+        check=True,
+    )
+    assert inst_proc.returncode == 0
+    assert (uni_home / ".config" / "zotero-nb-mcp" / ".env").is_file()
+
+    doc_env = {
+        **sub_env,
+        "ZOTERO_NB_ALLOWED_ROOTS": str(uni_storage),
+    }
+    doc_proc = subprocess.run(
+        [sys.executable, "-m", "zotero_nb_mcp.server", "--doctor"],
+        env=doc_env,
+        capture_output=True,
+        check=True,
+    )
+    assert doc_proc.returncode == 0
+    assert b"zotero-gemini-notebook-mcp doctor" in doc_proc.stdout

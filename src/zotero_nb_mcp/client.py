@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
 from .auth import TokenManager
-from .config import API_BASE, DEFAULT_CHUNK_SIZE, UPLOAD_BASE
+from .config import API_BASE, DEFAULT_CHUNK_SIZE, MAX_INLINE_TEXT_BYTES, UPLOAD_BASE
 from .models import (
     NotebookListResponse,
     NotebookResource,
@@ -29,6 +29,7 @@ MAX_RETRY_DELAY_S = 30.0
 _DEFAULT_READ_TIMEOUT_S = 120.0
 _DEFAULT_WRITE_TIMEOUT_S = 120.0
 _DEFAULT_CONNECT_TIMEOUT_S = 15.0
+_RESUME_SESSION_TTL_S = 6 * 3600.0
 
 
 class NotebookAPIError(RuntimeError):
@@ -199,6 +200,8 @@ class GeminiNotebookClient:
         self._cache_ttl = sources_cache_ttl_s
         self._cache_lock = threading.Lock()
         self._sources_cache: dict[str, tuple[float, list[SourceResource]]] = {}
+        self._resume_lock = threading.Lock()
+        self._resume_sessions: dict[tuple[str, str, str, str, int], tuple[str, int, float]] = {}
         self._http = httpx.Client(
             timeout=httpx.Timeout(
                 connect=_DEFAULT_CONNECT_TIMEOUT_S,
@@ -397,6 +400,12 @@ class GeminiNotebookClient:
     ) -> SourceResource:
         if mime_type not in ("text/plain", "text/markdown"):
             raise ValueError(f"Unsupported text mime_type: {mime_type}")
+        encoded_len = len(content.encode("utf-8"))
+        if encoded_len > MAX_INLINE_TEXT_BYTES:
+            raise ValueError(
+                f"Inline text content is {encoded_len:,} bytes, exceeding the "
+                f"{MAX_INLINE_TEXT_BYTES:,}-byte CreateSource limit; use upload_file_resumable."
+            )
         resp = self._request(
             "POST",
             f"{API_BASE}/{notebook_name}/sources",
@@ -444,41 +453,129 @@ class GeminiNotebookClient:
         *,
         deadline: float | None = None,
         existing_source_names: set[str] | None = None,
+        resume_key: str | None = None,
     ) -> SourceResource:
         """Stream a local file (up to 200 MiB) via Google's resumable upload protocol."""
         _check_deadline(deadline, f"uploading {file_path.name}")
         preexisting = set(existing_source_names or ())
 
-        start_resp = self._request(
-            "POST",
-            f"{UPLOAD_BASE}/{notebook_name}/sources:upload",
-            json_body={"source": {"displayName": display_name[:500]}},
-            extra_headers={
-                "X-Goog-Upload-Protocol": "resumable",
-                "X-Goog-Upload-Command": "start",
-                "X-Goog-Upload-Header-Content-Type": mime_type,
-                "X-Goog-Upload-Header-Content-Length": str(file_size),
-            },
-            is_write=True,
-            idempotent=True,
-            deadline=deadline,
+        session_key = (
+            (notebook_name, resume_key, display_name[:500], mime_type, file_size)
+            if resume_key
+            else None
         )
-        upload_url = start_resp.headers.get("X-Goog-Upload-URL")
-        if not upload_url:
-            raise NotebookAPIError("Upload session started without an X-Goog-Upload-URL header.")
 
-        granularity_raw = start_resp.headers.get("X-Goog-Upload-Chunk-Granularity", "0")
-        try:
-            granularity = int(granularity_raw)
-        except ValueError:
-            granularity = 0
+        def _evict_session() -> None:
+            if session_key is None:
+                return
+            with self._resume_lock:
+                self._resume_sessions.pop(session_key, None)
+
+        def _lookup_finalized_source() -> SourceResource:
+            target = display_name[:500].strip()
+            matches = [
+                s
+                for s in self.list_sources(notebook_name, force_refresh=True, deadline=deadline)
+                if s.state not in ("FAILED", "DELETING")
+                and s.name not in preexisting
+                and (s.display_name or "").strip() == target
+            ]
+            if matches:
+                matches.sort(key=lambda s: s.create_time or "", reverse=True)
+                return matches[0]
+            raise NotebookAPIError(
+                f"Upload session finalized for {file_path.name}, but the server "
+                "returned an empty body and the new source could not be located."
+            )
+
+        upload_url: str | None = None
+        granularity = 0
+        offset = 0
+        high_water_offset = 0
+
+        if session_key is not None:
+            now = time.monotonic()
+            with self._resume_lock:
+                cached = self._resume_sessions.get(session_key)
+                if cached is not None and (now - cached[2]) >= _RESUME_SESSION_TTL_S:
+                    self._resume_sessions.pop(session_key, None)
+                    cached = None
+            if cached is not None:
+                cached_url, cached_granularity, _ = cached
+                try:
+                    c_status, c_received, c_final = self._query_upload(
+                        cached_url, deadline=deadline
+                    )
+                except NotebookAPIError as q_err:
+                    is_stale_4xx = q_err.status_code is not None and (
+                        400 <= q_err.status_code < 500 and q_err.status_code not in (408, 429)
+                    )
+                    if is_stale_4xx:
+                        _evict_session()
+                    else:
+                        raise
+                else:
+                    if c_status == "final":
+                        _evict_session()
+                        self._invalidate_cache(notebook_name)
+                        if c_final is not None:
+                            return _parse_uploaded_source(c_final)
+                        return _lookup_finalized_source()
+                    if c_status == "cancelled":
+                        _evict_session()
+                    else:
+                        upload_url = cached_url
+                        granularity = cached_granularity
+                        offset = min(max(0, c_received), file_size)
+                        high_water_offset = offset
+                        logger.info(
+                            "Resuming upload for %s at offset %d/%d",
+                            file_path.name,
+                            offset,
+                            file_size,
+                        )
+
+        if upload_url is None:
+            start_resp = self._request(
+                "POST",
+                f"{UPLOAD_BASE}/{notebook_name}/sources:upload",
+                json_body={"source": {"displayName": display_name[:500]}},
+                extra_headers={
+                    "X-Goog-Upload-Protocol": "resumable",
+                    "X-Goog-Upload-Command": "start",
+                    "X-Goog-Upload-Header-Content-Type": mime_type,
+                    "X-Goog-Upload-Header-Content-Length": str(file_size),
+                },
+                is_write=True,
+                idempotent=True,
+                deadline=deadline,
+            )
+            upload_url = start_resp.headers.get("X-Goog-Upload-URL")
+            if not upload_url:
+                raise NotebookAPIError(
+                    "Upload session started without an X-Goog-Upload-URL header."
+                )
+
+            granularity_raw = start_resp.headers.get("X-Goog-Upload-Chunk-Granularity", "0")
+            try:
+                granularity = int(granularity_raw)
+            except ValueError:
+                granularity = 0
+            if session_key is not None:
+                with self._resume_lock:
+                    self._resume_sessions[session_key] = (
+                        upload_url,
+                        granularity,
+                        time.monotonic(),
+                    )
+
+        assert upload_url is not None
+        active_upload_url = upload_url
         chunk_size = self._chunk_size
         if granularity > 0:
             chunk_size = max(granularity, (chunk_size // granularity) * granularity)
 
         # Do NOT send Authorization to upload_url; the URL itself authorizes the session.
-        offset = 0
-        high_water_offset = 0
         chunk_retries = 0
         max_chunk_retries = 5
 
@@ -487,7 +584,7 @@ class GeminiNotebookClient:
             while True:
                 _check_deadline(deadline, f"querying upload status for {file_path.name}")
                 try:
-                    return self._query_upload(upload_url, deadline=deadline)
+                    return self._query_upload(active_upload_url, deadline=deadline)
                 except httpx.HTTPError as q_exc:
                     if chunk_retries >= max_chunk_retries:
                         raise NotebookAPIError(
@@ -503,24 +600,9 @@ class GeminiNotebookClient:
                         chunk_retries += 1
                         _sleep_bounded(min(20.0, 2**chunk_retries), deadline=deadline)
                         continue
+                    if q_err.status_code is not None and 400 <= q_err.status_code < 500:
+                        _evict_session()
                     raise
-
-        def _lookup_finalized_source() -> SourceResource:
-            target = display_name[:500].strip()
-            matches = [
-                s
-                for s in self.list_sources(notebook_name, force_refresh=True, deadline=deadline)
-                if s.state != "FAILED"
-                and s.name not in preexisting
-                and (s.display_name or "").strip() == target
-            ]
-            if matches:
-                matches.sort(key=lambda s: s.create_time or "", reverse=True)
-                return matches[0]
-            raise NotebookAPIError(
-                f"Upload session finalized for {file_path.name}, but the server "
-                "returned an empty body and the new source could not be located."
-            )
 
         def _handle_recovery(
             err_hint: str, retry_delay: float | None = None
@@ -535,67 +617,64 @@ class GeminiNotebookClient:
             _sleep_bounded(delay, deadline=deadline)
             status, received, final_resp = _recover_offset()
             if status == "cancelled":
+                _evict_session()
                 raise NotebookAPIError(
                     f"Resumable upload session was cancelled by the server for {file_path.name}."
                 )
             if status == "final":
+                _evict_session()
                 self._invalidate_cache(notebook_name)
                 if final_resp is not None:
                     return _parse_uploaded_source(final_resp)
                 return _lookup_finalized_source()
-            if received >= file_size:
-                high_water_offset = max(high_water_offset, file_size)
-                offset = file_size
-                return _finalize_empty()
-            offset = received
-            if received > high_water_offset:
-                high_water_offset = received
+            new_off = min(max(0, received), file_size)
+            offset = new_off
+            if new_off > high_water_offset:
+                high_water_offset = new_off
             return None
-
-        def _finalize_empty() -> SourceResource:
-            nonlocal chunk_retries
-            while True:
-                _check_deadline(deadline, f"finalizing {file_path.name}")
-                try:
-                    fin_resp = self._http.post(
-                        upload_url,
-                        content=b"",
-                        headers={
-                            "Content-Length": "0",
-                            "X-Goog-Upload-Offset": str(file_size),
-                            "X-Goog-Upload-Command": "finalize",
-                        },
-                        timeout=_bounded_timeout(deadline),
-                    )
-                except httpx.HTTPError as f_exc:
-                    maybe_done = _handle_recovery(str(f_exc))
-                    if maybe_done is not None:
-                        return maybe_done
-                    continue
-
-                if fin_resp.status_code in (408, 429) or fin_resp.status_code >= 500:
-                    if chunk_retries < max_chunk_retries:
-                        maybe_done = _handle_recovery(
-                            f"HTTP {fin_resp.status_code}",
-                            retry_delay=_parse_retry_delay(fin_resp),
-                        )
-                        if maybe_done is not None:
-                            return maybe_done
-                        continue
-                if fin_resp.status_code >= 400:
-                    raise NotebookAPIError(
-                        _format_api_error(fin_resp),
-                        status_code=fin_resp.status_code,
-                    )
-                self._invalidate_cache(notebook_name)
-                return _parse_uploaded_source(fin_resp)
 
         with file_path.open("rb") as fh:
             while True:
                 _check_deadline(deadline, f"uploading chunk for {file_path.name}")
                 remaining = file_size - offset
                 if remaining <= 0:
-                    return _finalize_empty()
+                    _check_deadline(deadline, f"finalizing {file_path.name}")
+                    try:
+                        fin_resp = self._http.post(
+                            active_upload_url,
+                            content=b"",
+                            headers={
+                                "Content-Length": "0",
+                                "X-Goog-Upload-Offset": str(file_size),
+                                "X-Goog-Upload-Command": "finalize",
+                            },
+                            timeout=_bounded_timeout(deadline),
+                        )
+                    except httpx.HTTPError as f_exc:
+                        maybe_done = _handle_recovery(str(f_exc))
+                        if maybe_done is not None:
+                            return maybe_done
+                        continue
+
+                    if fin_resp.status_code in (408, 429) or fin_resp.status_code >= 500:
+                        if chunk_retries < max_chunk_retries:
+                            maybe_done = _handle_recovery(
+                                f"HTTP {fin_resp.status_code}",
+                                retry_delay=_parse_retry_delay(fin_resp),
+                            )
+                            if maybe_done is not None:
+                                return maybe_done
+                            continue
+                    if fin_resp.status_code >= 400:
+                        _evict_session()
+                        raise NotebookAPIError(
+                            _format_api_error(fin_resp),
+                            status_code=fin_resp.status_code,
+                        )
+                    _evict_session()
+                    self._invalidate_cache(notebook_name)
+                    return _parse_uploaded_source(fin_resp)
+
                 to_read = min(chunk_size, remaining)
                 fh.seek(offset)
                 chunk = fh.read(to_read)
@@ -611,7 +690,7 @@ class GeminiNotebookClient:
                 }
                 try:
                     resp = self._http.post(
-                        upload_url,
+                        active_upload_url,
                         content=chunk,
                         headers=headers,
                         timeout=_bounded_timeout(deadline),
@@ -633,12 +712,14 @@ class GeminiNotebookClient:
                         continue
 
                 if resp.status_code >= 400:
+                    _evict_session()
                     raise NotebookAPIError(
                         _format_api_error(resp),
                         status_code=resp.status_code,
                     )
 
                 if is_last or resp.headers.get("X-Goog-Upload-Status", "").lower() == "final":
+                    _evict_session()
                     self._invalidate_cache(notebook_name)
                     return _parse_uploaded_source(resp)
 
@@ -685,7 +766,7 @@ class GeminiNotebookClient:
             end = min(end, deadline)
         while True:
             source = self.get_source(source_name, deadline=deadline)
-            if source.state in ("ACTIVE", "FAILED") or time.monotonic() >= end:
+            if source.state in ("ACTIVE", "FAILED", "DELETING") or time.monotonic() >= end:
                 return source
             remaining = end - time.monotonic()
             if remaining <= 0:

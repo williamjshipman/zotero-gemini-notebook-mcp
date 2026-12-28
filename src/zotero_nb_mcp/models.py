@@ -66,7 +66,7 @@ NonEmptyStr = Annotated[
     ),
 ]
 
-SourceState = Literal["PROCESSING", "ACTIVE", "FAILED"] | str
+SourceState = Literal["PROCESSING", "ACTIVE", "FAILED", "DELETING"] | str
 
 
 class ZoteroMetadata(BaseModel):
