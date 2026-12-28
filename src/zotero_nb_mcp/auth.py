@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
+import webbrowser
 from pathlib import Path
 
 import requests
@@ -31,6 +33,36 @@ class AuthError(RuntimeError):
 def _sha256_file_bytes(path: Path) -> str | None:
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _resolve_adc_path() -> Path | None:
+    """Resolve the active ADC JSON path matching google-auth precedence."""
+    gac = (os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+    if gac:
+        path = Path(gac)
+        try:
+            return path.resolve() if path.is_file() else None
+        except OSError:
+            return None
+
+    cloudsdk_cfg = (os.environ.get("CLOUDSDK_CONFIG") or "").strip()
+    if cloudsdk_cfg:
+        cfg_adc = Path(cloudsdk_cfg) / "application_default_credentials.json"
+        try:
+            return cfg_adc.resolve() if cfg_adc.is_file() else None
+        except OSError:
+            return None
+
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        default_adc = base / "gcloud" / "application_default_credentials.json"
+    else:
+        default_adc = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+    try:
+        return default_adc.resolve() if default_adc.is_file() else None
     except OSError:
         return None
 
@@ -81,15 +113,42 @@ def run_interactive_oauth(settings: Settings) -> Path:
             "Set ZOTERO_NB_CLIENT_SECRET to your downloaded OAuth Desktop "
             "client_secret.json path before running --auth."
         )
-    flow = InstalledAppFlow.from_client_secrets_file(
-        str(settings.client_secret_path),
-        scopes=list(SCOPES),
-    )
-    creds = flow.run_local_server(
-        port=0,
-        access_type="offline",
-        prompt="consent",
-    )
+    try:
+        flow = InstalledAppFlow.from_client_secrets_file(
+            str(settings.client_secret_path),
+            scopes=list(SCOPES),
+        )
+    except (ValueError, KeyError, OSError) as exc:
+        raise AuthError(
+            f"Invalid OAuth client secret file {settings.client_secret_path}: {exc}"
+        ) from exc
+
+    try:
+        try:
+            creds = flow.run_local_server(
+                port=0,
+                access_type="offline",
+                prompt="consent",
+                open_browser=True,
+            )
+        except webbrowser.Error:
+            print(
+                "No runnable browser detected; open the authorization URL below manually.",
+                file=sys.stderr,
+            )
+            creds = flow.run_local_server(
+                port=0,
+                access_type="offline",
+                prompt="consent",
+                open_browser=False,
+            )
+    except AuthError:
+        raise
+    except KeyboardInterrupt:
+        raise
+    except Exception as exc:
+        raise AuthError(f"OAuth sign-in failed: {exc}") from exc
+
     _write_secure_token(settings.token_path, creds.to_json())
     return settings.token_path
 
@@ -103,6 +162,8 @@ class TokenManager:
         self._creds: BaseCredentials | None = None
         self._uses_adc = False
         self._token_digest: str | None = None
+        self._adc_path: Path | None = None
+        self._adc_digest: str | None = None
         self._quota_project: str | None = settings.gcp_project_id
 
     def _load_locked(self) -> None:
@@ -115,6 +176,8 @@ class TokenManager:
             )
             self._uses_adc = False
             self._token_digest = hashlib.sha256(raw).hexdigest()
+            self._adc_path = None
+            self._adc_digest = None
             # Personal OAuth tokens only send x-goog-user-project when explicitly set
             # via ZOTERO_NB_GCP_PROJECT (never from ambient GOOGLE_CLOUD_PROJECT).
             self._quota_project = self._settings.gcp_project_id
@@ -125,6 +188,8 @@ class TokenManager:
         self._creds = creds
         self._uses_adc = True
         self._token_digest = None
+        self._adc_path = _resolve_adc_path()
+        self._adc_digest = _sha256_file_bytes(self._adc_path) if self._adc_path else None
         self._quota_project = (
             self._settings.gcp_project_id
             or getattr(creds, "quota_project_id", None)
@@ -193,6 +258,17 @@ class TokenManager:
                 self._token_digest = None
                 self._load_locked()
                 return True
+            if self._uses_adc:
+                cur_adc_path = _resolve_adc_path()
+                cur_adc_digest = _sha256_file_bytes(cur_adc_path) if cur_adc_path else None
+                if cur_adc_path != self._adc_path or cur_adc_digest != self._adc_digest:
+                    logger.info(
+                        "Detected updated ADC credentials (%s); reloading.",
+                        cur_adc_path,
+                    )
+                    self._creds = None
+                    self._load_locked()
+                    return True
             return False
         if not token_path.is_file():
             return False

@@ -174,11 +174,21 @@ def _backup_file(path: Path, dry_run: bool) -> Path | None:
     return backup
 
 
+def _configure_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def _read_json_object(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Malformed JSON in existing config {path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -316,7 +326,7 @@ def _claude_desktop_config_path(home: Path, *, use_env_appdata: bool = False) ->
 
 
 def _parse_env_key(line: str) -> str | None:
-    stripped = line.strip()
+    stripped = line.lstrip("\ufeff").strip()
     if not stripped or stripped.startswith("#"):
         return None
     if stripped.startswith("export "):
@@ -325,6 +335,15 @@ def _parse_env_key(line: str) -> str | None:
         return None
     key = stripped.split("=", 1)[0].strip()
     return key or None
+
+
+def _format_env_value(val: str) -> str:
+    if "\n" in val or "\r" in val:
+        raise RuntimeError(f"Refusing to write multiline value into .env: {val!r}")
+    if val != val.strip() or any(ch in val for ch in ("#", "'", '"', "$")):
+        escaped = val.replace("\\", "\\\\").replace("'", "\\'")
+        return f"'{escaped}'"
+    return val
 
 
 def _update_env_file(
@@ -338,7 +357,7 @@ def _update_env_file(
     env_path = home / ".config" / "zotero-nb-mcp" / ".env"
     existing_lines: list[str] = []
     if env_path.is_file():
-        existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+        existing_lines = env_path.read_text(encoding="utf-8-sig").splitlines()
 
     existing_keys = {key for line in existing_lines if (key := _parse_env_key(line)) is not None}
 
@@ -367,20 +386,20 @@ def _update_env_file(
         key = _parse_env_key(line)
         if key is not None and key in updates:
             if key not in handled:
-                new_lines.append(f"{key}={updates[key]}")
+                new_lines.append(f"{key}={_format_env_value(updates[key])}")
                 handled.add(key)
             continue
         new_lines.append(line)
 
     for key, val in updates.items():
         if key not in handled:
-            new_lines.append(f"{key}={val}")
+            new_lines.append(f"{key}={_format_env_value(val)}")
 
     content = "\n".join(new_lines) + "\n"
     if dry_run:
         print(f"[dry-run] Would write env file: {env_path}")
         for key, val in updates.items():
-            print(f"[dry-run]   {key}={val}")
+            print(f"[dry-run]   {key}={_format_env_value(val)}")
         return
 
     env_target = env_path.resolve(strict=False) if env_path.is_symlink() else env_path
@@ -411,7 +430,7 @@ def _update_env_file(
 
     print(f"Updated {env_path}:")
     for key, val in updates.items():
-        print(f"  {key}={val}")
+        print(f"  {key}={_format_env_value(val)}")
 
 
 CliRunner = Callable[[list[str]], subprocess.CompletedProcess[str]]
@@ -422,6 +441,8 @@ def _default_cli_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         cmd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
 
@@ -471,15 +492,56 @@ def _export_skill_zips(repo_root: Path, out_dir: Path, dry_run: bool) -> list[Pa
     return built
 
 
-def _codex_mcp_registered(codex_exe: str, plugin_dest: Path, cli_runner: CliRunner) -> bool:
+def _extract_project_arg(text: str) -> str | None:
+    # JSON array form: "--project", "/path/to/plugin"
+    m_json = re.search(r'"--project"\s*,\s*"((?:\\.|[^"\\])*)"', text)
+    if m_json:
+        try:
+            return json.loads(f'"{m_json.group(1)}"').strip() or None
+        except json.JSONDecodeError:
+            return m_json.group(1).strip() or None
+    # Quoted plain text form: --project "/path/with spaces" or '--project' '...'
+    m_quoted = re.search(r"""--project(?:\s+|=)(?:"([^"]+)"|'([^']+)')""", text)
+    if m_quoted:
+        return (m_quoted.group(1) or m_quoted.group(2) or "").strip() or None
+    # Unquoted plain text form: --project /path/with spaces zotero-nb-mcp
+    m_plain = re.search(
+        r"--project(?:\s+|=)(.+?)(?=\s+(?:zotero-nb-mcp|--|[A-Za-z_]+=)|\r|\n|$)",
+        text,
+    )
+    if m_plain:
+        val = m_plain.group(1).strip().rstrip(",")
+        return val or None
+    return None
+
+
+def _norm_compare_path(path: Path) -> str:
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        resolved = path
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
+def _codex_mcp_registered(
+    codex_exe: str, plugin_dest: Path, home: Path, cli_runner: CliRunner
+) -> bool:
     check = cli_runner([codex_exe, "mcp", "get", PLUGIN_NAME])
     if check.returncode != 0:
         return False
-    combined = f"{check.stdout}\n{check.stderr}"
+    combined = f"{check.stdout or ''}\n{check.stderr or ''}"
     # Ensure it does not contain an unexpanded placeholder or wrong project path.
     if "${PLUGIN_ROOT}" in combined or "${CURSOR_PLUGIN_ROOT}" in combined:
         return False
-    return str(plugin_dest).lower() in combined.lower() or "zotero-nb-mcp" in combined
+    if "zotero-nb-mcp" not in combined:
+        return False
+    proj_raw = _extract_project_arg(combined)
+    if not proj_raw:
+        return False
+    proj_norm = Path(_norm_compare_path(Path(proj_raw)))
+    dest_norm = Path(_norm_compare_path(plugin_dest))
+    cache_norm = Path(_norm_compare_path(home / ".codex" / "plugins" / "cache"))
+    return proj_norm == dest_norm or proj_norm.is_relative_to(cache_norm)
 
 
 def _install_codex(
@@ -544,7 +606,7 @@ def _install_codex(
     if add_res.returncode == 0:
         print(f"Activated Codex plugin {selector}")
     else:
-        combined = f"{add_res.stdout}\n{add_res.stderr}".strip()
+        combined = f"{add_res.stdout or ''}\n{add_res.stderr or ''}".strip()
         if "already installed" in combined.lower():
             print(f"Codex plugin {selector} is already installed.")
         else:
@@ -553,7 +615,7 @@ def _install_codex(
                 file=sys.stderr,
             )
 
-    if not _codex_mcp_registered(codex_exe, plugin_dest, cli_runner):
+    if not _codex_mcp_registered(codex_exe, plugin_dest, home, cli_runner):
         uv_cmd = shutil.which("uv") or "uv"
         cli_runner([codex_exe, "mcp", "remove", PLUGIN_NAME])
         mcp_res = cli_runner(
@@ -576,7 +638,7 @@ def _install_codex(
         if mcp_res.returncode == 0:
             print(f"Registered MCP server {PLUGIN_NAME} in Codex config.")
         else:
-            combined = f"{mcp_res.stdout}\n{mcp_res.stderr}".strip()
+            combined = f"{mcp_res.stdout or ''}\n{mcp_res.stderr or ''}".strip()
             raise RuntimeError(
                 f"`codex mcp add {PLUGIN_NAME}` failed ({mcp_res.returncode}): {combined}"
             )
@@ -607,7 +669,7 @@ def _install_claude_code(
 
     mp_res = cli_runner([claude_exe, "plugin", "marketplace", "add", str(repo_root)])
     if mp_res.returncode != 0:
-        combined = f"{mp_res.stdout}\n{mp_res.stderr}".strip()
+        combined = f"{mp_res.stdout or ''}\n{mp_res.stderr or ''}".strip()
         if "already" not in combined.lower():
             print(
                 f"Warning: `claude plugin marketplace add` returned {mp_res.returncode}: {combined}",
@@ -618,13 +680,13 @@ def _install_claude_code(
     if inst_res.returncode == 0:
         print(f"Installed/enabled Claude Code plugin {selector}")
         return
-    combined = f"{inst_res.stdout}\n{inst_res.stderr}".strip()
+    combined = f"{inst_res.stdout or ''}\n{inst_res.stderr or ''}".strip()
     if "already" in combined.lower():
         upd_res = cli_runner([claude_exe, "plugin", "update", selector])
         if upd_res.returncode == 0:
             print(f"Updated Claude Code plugin {selector}")
             return
-        combined = f"{upd_res.stdout}\n{upd_res.stderr}".strip()
+        combined = f"{upd_res.stdout or ''}\n{upd_res.stderr or ''}".strip()
     raise RuntimeError(
         f"`claude plugin install {selector}` failed ({inst_res.returncode}): {combined}"
     )
@@ -719,6 +781,9 @@ def install_targets(
         if "all" in targets
         else list(dict.fromkeys(targets))
     )
+    if (allowed_roots or gcp_project) and "env" not in selected:
+        if any(t != "claude-desktop" for t in selected):
+            selected = ["env", *selected]
 
     errors: list[tuple[str, Exception]] = []
     for target in selected:
@@ -776,6 +841,7 @@ def install_targets(
 
 
 def main() -> None:
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(
         description="Install zotero-gemini-notebook plugin across AI agents."
     )

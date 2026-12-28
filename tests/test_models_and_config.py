@@ -256,6 +256,9 @@ def test_settings_env_aliases_and_defaults(monkeypatch: pytest.MonkeyPatch, tmp_
     assert s3.allowed_roots == (root1.resolve(),)
 
     # Unknown ~user raises ValidationError cleanly (not raw RuntimeError)
+    # On Windows, expanduser() guesses a sibling of the profile folder for any ~user when
+    # USERNAME matches that folder's name, and raises only when they differ.
+    monkeypatch.setenv("USERNAME", "not-the-profile-folder")
     with pytest.raises(PydanticValidationError):
         Settings(_env_file=None, allowed_roots=["~nonexistent_user_xyz_99999/Zotero"])
 
@@ -266,3 +269,21 @@ def test_settings_env_aliases_and_defaults(monkeypatch: pytest.MonkeyPatch, tmp_
     monkeypatch.setenv("ZOTERO_NB_CHUNK_SIZE", str(CHUNK_GRANULARITY + 1))
     with pytest.raises(PydanticValidationError, match="multiple of"):
         Settings(_env_file=None)
+
+
+def test_upload_timeout_and_bom_env_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("ZOTERO_NB_UPLOAD_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("ZOTERO_NB_UPLOAD_TIMEOUT_SECONDS", raising=False)
+    assert Settings(_env_file=None).upload_timeout_seconds == 270.0
+
+    monkeypatch.setenv("ZOTERO_NB_UPLOAD_TIMEOUT_S", "600")
+    assert Settings(_env_file=None).upload_timeout_seconds == 600.0
+
+    monkeypatch.setenv("ZOTERO_NB_UPLOAD_TIMEOUT_S", "5")
+    with pytest.raises(PydanticValidationError):
+        Settings(_env_file=None)
+
+    monkeypatch.delenv("ZOTERO_NB_UPLOAD_TIMEOUT_S", raising=False)
+    bom_env = tmp_path / "bom.env"
+    bom_env.write_bytes("\ufeffZOTERO_NB_GCP_PROJECT=from-bom-proj\n".encode("utf-8"))
+    assert Settings(_env_file=bom_env).gcp_project_id == "from-bom-proj"
