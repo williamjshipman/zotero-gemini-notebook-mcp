@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 # Prevent FastMCP from loading FASTMCP_* overrides (e.g., FASTMCP_TRANSPORT=http)
 # from an untrusted working-directory .env file.
@@ -25,7 +26,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from .auth import AuthError, TokenManager, run_interactive_oauth
 from .client import GeminiNotebookClient, NotebookAPIError
-from .config import Settings
+from .config import MAX_FILE_BYTES, MAX_INLINE_TEXT_BYTES, Settings
 from .doctor import format_doctor_report, run_doctor
 from .ledger import (
     IngestionLedger,
@@ -61,6 +62,7 @@ from .validation import (
     citekey_matches_source_name,
     format_display_name,
     load_notes,
+    mime_types_compatible,
     resolve_local_file,
     sha256_file,
     verify_pdf_text_layer,
@@ -136,7 +138,23 @@ def prompt_zotero_notebook_setup() -> str:
 
 
 _SHORT_TOOL_DEADLINE_S = 52.0
-_LONG_TOOL_DEADLINE_S = 270.0
+
+
+def _configure_utf8_stream(stream: object) -> None:
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _acquire_lock_bounded(lock: threading.Lock, deadline: float, context: str) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise NotebookAPIError(f"Tool timeout budget exceeded before {context}.")
+    if not lock.acquire(timeout=remaining):
+        raise NotebookAPIError(f"Tool timeout budget exceeded waiting for lock before {context}.")
 
 
 class LedgerError(RuntimeError):
@@ -154,6 +172,46 @@ class _Runtime:
         )
         self._ledger_lock = threading.Lock()
         self._ledger: IngestionLedger | None = None
+        self._nb_state_lock = threading.Lock()
+        self._nb_locks: dict[str, threading.Lock] = {}
+        self._nb_epochs: dict[str, int] = {}
+
+    def _ensure_nb_state(self) -> tuple[threading.Lock, dict[str, threading.Lock], dict[str, int]]:
+        with _runtime_lock:
+            state_lock = getattr(self, "_nb_state_lock", None)
+            if state_lock is None:
+                state_lock = threading.Lock()
+                self._nb_state_lock = state_lock
+            nb_locks = getattr(self, "_nb_locks", None)
+            if nb_locks is None:
+                nb_locks = {}
+                self._nb_locks = nb_locks
+            nb_epochs = getattr(self, "_nb_epochs", None)
+            if nb_epochs is None:
+                nb_epochs = {}
+                self._nb_epochs = nb_epochs
+            return state_lock, nb_locks, nb_epochs
+
+    def get_notebook_lock(self, notebook_name: str) -> threading.Lock:
+        state_lock, nb_locks, _ = self._ensure_nb_state()
+        with state_lock:
+            lock = nb_locks.get(notebook_name)
+            if lock is None:
+                lock = threading.Lock()
+                nb_locks[notebook_name] = lock
+            return lock
+
+    def get_notebook_epoch(self, notebook_name: str) -> int:
+        state_lock, _, nb_epochs = self._ensure_nb_state()
+        with state_lock:
+            return nb_epochs.get(notebook_name, 0)
+
+    def bump_notebook_epoch(self, notebook_name: str) -> int:
+        state_lock, _, nb_epochs = self._ensure_nb_state()
+        with state_lock:
+            nxt = nb_epochs.get(notebook_name, 0) + 1
+            nb_epochs[notebook_name] = nxt
+            return nxt
 
     @property
     def ledger(self) -> IngestionLedger:
@@ -201,6 +259,8 @@ class _IngestOutcome:
     result: SingleDocumentResult
     notes_markdown: str | None = None
     metadata_json: dict | None = None
+    notes_updated: bool = False
+    metadata_updated: bool = False
 
 
 _runtime_lock = threading.Lock()
@@ -260,16 +320,113 @@ def _upload_csv_string(
         tmp_path.unlink(missing_ok=True)
 
 
+def _upload_markdown_content(
+    rt: _Runtime,
+    notebook_name: str,
+    display_name: str,
+    content: str,
+    *,
+    deadline: float | None = None,
+) -> SourceResource:
+    encoded = content.encode("utf-8")
+    if len(encoded) <= MAX_INLINE_TEXT_BYTES:
+        return rt.client.create_text_source(
+            notebook_name,
+            display_name,
+            content,
+            mime_type="text/markdown",
+            deadline=deadline,
+        )
+    if len(encoded) > MAX_FILE_BYTES:
+        raise ValidationError(
+            f"Markdown content is {len(encoded):,} bytes, exceeding the "
+            f"{MAX_FILE_BYTES:,}-byte upload limit."
+        )
+    with tempfile.NamedTemporaryFile(mode="wb", suffix=".md", delete=False) as tmp:
+        tmp.write(encoded)
+        tmp_path = Path(tmp.name)
+    try:
+        return rt.client.upload_file_resumable(
+            notebook_name=notebook_name,
+            file_path=tmp_path,
+            mime_type="text/markdown",
+            display_name=display_name,
+            file_size=len(encoded),
+            deadline=deadline,
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _metadata_differs(existing_record: dict[str, Any], metadata_json: dict[str, Any]) -> bool:
+    for field in (
+        "citekey",
+        "zotero_key",
+        "title",
+        "year",
+        "venue",
+        "doi",
+        "url",
+        "display_name_override",
+    ):
+        inc = metadata_json.get(field)
+        if inc is None:
+            continue
+        inc_str = str(inc).strip()
+        if not inc_str:
+            continue
+        prev = existing_record.get(field)
+        prev_str = str(prev).strip() if prev is not None else ""
+        if field == "zotero_key":
+            if inc_str.upper() != prev_str.upper():
+                return True
+        elif inc_str != prev_str:
+            return True
+
+    for field in ("authors", "collections", "tags"):
+        inc_list = metadata_json.get(field)
+        if not isinstance(inc_list, list) or not inc_list:
+            continue
+        prev_raw = existing_record.get(field)
+        prev_list: list[Any] = []
+        if isinstance(prev_raw, list):
+            prev_list = prev_raw
+        elif isinstance(prev_raw, str) and prev_raw.strip():
+            try:
+                parsed = json.loads(prev_raw)
+                if isinstance(parsed, list):
+                    prev_list = parsed
+            except json.JSONDecodeError:
+                prev_list = []
+        if inc_list != prev_list:
+            return True
+
+    return False
+
+
 def _find_remote_duplicate(
     active_remote_sources: list[SourceResource],
     display_name: str,
     metadata: ZoteroMetadata,
+    mime_type: str,
+    override_source_names: set[str] | None = None,
 ) -> SourceResource | None:
     target = " ".join(display_name.split()).lower()
-    has_strong_id = bool(metadata.citekey or metadata.zotero_key or metadata.display_name_override)
+    has_override = bool(metadata.display_name_override)
+    has_strong_id = bool(metadata.citekey or metadata.zotero_key or has_override)
     for src in active_remote_sources:
+        if not mime_types_compatible(mime_type, src.mime_type, src.display_name):
+            continue
         existing_name = " ".join((src.display_name or "").split())
+        if has_override:
+            if existing_name.lower() == target:
+                return src
+            continue
+        if override_source_names and src.name in override_source_names:
+            continue
         if metadata.citekey and citekey_matches_source_name(metadata.citekey, existing_name):
+            return src
+        if metadata.zotero_key and citekey_matches_source_name(metadata.zotero_key, existing_name):
             return src
         if has_strong_id and existing_name.lower() == target:
             return src
@@ -318,51 +475,119 @@ def _ingest_single_file(
     digest = sha256_file(resolved)
     meta_json = metadata.model_dump(mode="json")
 
-    active_remote = [s for s in remote_sources if s.state != "FAILED"]
+    active_remote = [s for s in remote_sources if s.state not in ("FAILED", "DELETING")]
     active_remote_names = {s.name for s in active_remote}
 
     # Run dedup BEFORE OCR validation so already-uploaded scanned PDFs skip cleanly.
     if not force_reupload:
-        local_dup = ledger.find_duplicate(notebook_name, digest, metadata.citekey)
+        local_dup = ledger.find_duplicate(
+            notebook_name,
+            digest,
+            metadata.citekey,
+            zotero_key=metadata.zotero_key,
+            mime_type=mime,
+            display_name_override=metadata.display_name_override,
+            active_source_names=active_remote_names,
+        )
         if local_dup:
             rec = local_dup["record"]
-            if rec["source_name"] in active_remote_names:
-                existing_notes = (rec.get("notes_markdown") or "").strip()
-                notes_stored = bool(existing_notes)
+            same_item = local_dup.get("same_item", True)
+            if not same_item:
                 dup_ledger_error: str | None = None
-                if notes and notes != existing_notes:
-                    # Preserve the recorded sha256/file_path/size for citekey hits so
-                    # v2 metadata/notes never masquerade as v1's exact file hash.
-                    try:
-                        ledger.record(
-                            notebook_name=notebook_name,
-                            sha256=rec["sha256"],
-                            display_name=rec["display_name"],
-                            source_name=rec["source_name"],
-                            file_path=rec["file_path"],
-                            mime_type=rec["mime_type"],
-                            size_bytes=rec["size_bytes"],
-                            metadata=meta_json,
-                            notes_markdown=notes,
-                            supersede_citekey=False,
-                        )
-                        notes_stored = True
-                    except (LedgerError, sqlite3.Error) as exc:
-                        notes_stored = False
-                        dup_ledger_error = str(exc)
-                        logger.warning("Could not update notes in ledger: %s", exc)
+                try:
+                    ledger.record(
+                        notebook_name=notebook_name,
+                        sha256=digest,
+                        display_name=display_name,
+                        source_name=rec["source_name"],
+                        file_path=str(resolved),
+                        mime_type=mime,
+                        size_bytes=size,
+                        metadata=meta_json,
+                        notes_markdown=notes,
+                        supersede_citekey=False,
+                    )
+                except (LedgerError, sqlite3.Error) as exc:
+                    dup_ledger_error = str(exc)
+                    logger.warning("Could not record shared-file item in ledger: %s", exc)
                 return _IngestOutcome(
                     result=SingleDocumentResult(
                         status="skipped_duplicate",
-                        match_type=f"local_ledger_{local_dup['reason']}",
-                        display_name=rec["display_name"],
+                        match_type="local_ledger_sha256",
+                        display_name=display_name,
                         source_name=rec["source_name"],
                         sha256=digest,
-                        notes_captured=notes_stored,
+                        notes_captured=bool(notes and dup_ledger_error is None),
                         ledger_error=dup_ledger_error,
-                    )
+                    ),
+                    notes_markdown=notes,
+                    metadata_json=meta_json,
+                    notes_updated=bool(notes and dup_ledger_error is None),
+                    metadata_updated=(dup_ledger_error is None),
                 )
-        remote_dup = _find_remote_duplicate(active_remote, display_name, metadata)
+
+            existing_notes = (rec.get("notes_markdown") or "").strip()
+            notes_changed = bool(notes and notes != existing_notes)
+            meta_changed = _metadata_differs(rec, meta_json)
+            notes_stored = bool(existing_notes)
+            dup_ledger_error = None
+            if notes_changed or meta_changed:
+                record_meta = dict(meta_json)
+                if not record_meta.get("citekey") and not record_meta.get("zotero_key"):
+                    record_meta["citekey"] = rec.get("citekey")
+                    record_meta["zotero_key"] = rec.get("zotero_key")
+                    if not record_meta.get("display_name_override"):
+                        record_meta["display_name_override"] = rec.get("display_name_override")
+                # Preserve the recorded sha256/file_path/size for citekey/zotero_key hits so
+                # v2 metadata/notes never masquerade as v1's exact file hash.
+                try:
+                    ledger.record(
+                        notebook_name=notebook_name,
+                        sha256=rec["sha256"],
+                        display_name=rec["display_name"],
+                        source_name=rec["source_name"],
+                        file_path=rec["file_path"],
+                        mime_type=rec["mime_type"],
+                        size_bytes=rec["size_bytes"],
+                        metadata=record_meta,
+                        notes_markdown=notes,
+                        supersede_citekey=False,
+                    )
+                    if notes_changed:
+                        notes_stored = True
+                except (LedgerError, sqlite3.Error) as exc:
+                    if notes_changed:
+                        notes_stored = False
+                    dup_ledger_error = str(exc)
+                    logger.warning("Could not update metadata/notes in ledger: %s", exc)
+            return _IngestOutcome(
+                result=SingleDocumentResult(
+                    status="skipped_duplicate",
+                    match_type=f"local_ledger_{local_dup['reason']}",
+                    display_name=rec["display_name"],
+                    source_name=rec["source_name"],
+                    sha256=digest,
+                    notes_captured=notes_stored,
+                    ledger_error=dup_ledger_error,
+                ),
+                notes_markdown=notes,
+                metadata_json=meta_json,
+                notes_updated=bool(notes_changed and dup_ledger_error is None),
+                metadata_updated=bool((notes_changed or meta_changed) and dup_ledger_error is None),
+            )
+
+        override_source_names = {
+            r["source_name"]
+            for r in ledger.get_all(notebook_name)
+            if r.get("display_name_override")
+        }
+        remote_dup = _find_remote_duplicate(
+            active_remote,
+            display_name,
+            metadata,
+            mime,
+            override_source_names=override_source_names,
+        )
         if remote_dup:
             notes_stored = bool(notes)
             dup_ledger_error = None
@@ -392,7 +617,11 @@ def _ingest_single_file(
                     sha256=digest,
                     notes_captured=notes_stored,
                     ledger_error=dup_ledger_error,
-                )
+                ),
+                notes_markdown=notes,
+                metadata_json=meta_json,
+                notes_updated=bool(notes and dup_ledger_error is None),
+                metadata_updated=(dup_ledger_error is None),
             )
 
     if mime == "application/pdf" and not allow_scanned:
@@ -411,9 +640,11 @@ def _ingest_single_file(
         file_size=size,
         deadline=deadline,
         existing_source_names=preexisting_names,
+        resume_key=digest,
     )
     # Record in remote_sources immediately so later items in the same call see it even if ledger fails.
     remote_sources.append(uploaded)
+    rt.bump_notebook_epoch(notebook_name)
 
     ledger_error: str | None = None
     try:
@@ -452,6 +683,8 @@ def _ingest_single_file(
         ),
         notes_markdown=notes,
         metadata_json=meta_json,
+        notes_updated=bool(notes and ledger_error is None),
+        metadata_updated=True,
     )
 
 
@@ -528,7 +761,7 @@ def list_notebook_sources(
     annotations={"readOnlyHint": True, "openWorldHint": True},
 )
 def get_source_status(source_name: SourceName) -> SourceStatusResult:
-    """Check processing status (PROCESSING, ACTIVE, FAILED) for a source."""
+    """Check processing status (PROCESSING, ACTIVE, FAILED, DELETING) for a source."""
     try:
         rt = _get_runtime()
         deadline = time.monotonic() + _SHORT_TOOL_DEADLINE_S
@@ -545,7 +778,7 @@ def get_source_status(source_name: SourceName) -> SourceStatusResult:
 
 
 @mcp.tool(
-    timeout=300,
+    timeout=None,
     annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
 )
 def contribute_zotero_document(
@@ -575,24 +808,29 @@ def contribute_zotero_document(
     except PydanticValidationError as exc:
         raise ToolError(str(exc)) from exc
 
-    deadline = time.monotonic() + _LONG_TOOL_DEADLINE_S
     try:
         rt = _get_runtime()
-        remote_sources = rt.client.list_sources(
-            notebook_name, force_refresh=True, deadline=deadline
-        )
-        outcome = _ingest_single_file(
-            rt,
-            notebook_name=notebook_name,
-            file_path=item.file_path,
-            metadata=item.metadata,
-            notes_markdown=item.notes_markdown,
-            notes_path=item.notes_path,
-            allow_scanned=item.allow_scanned,
-            force_reupload=force_reupload,
-            remote_sources=remote_sources,
-            deadline=deadline,
-        )
+        deadline = time.monotonic() + rt.settings.upload_timeout_seconds
+        nb_lock = rt.get_notebook_lock(notebook_name)
+        _acquire_lock_bounded(nb_lock, deadline, f"ingesting {item.file_path}")
+        try:
+            remote_sources = rt.client.list_sources(
+                notebook_name, force_refresh=True, deadline=deadline
+            )
+            outcome = _ingest_single_file(
+                rt,
+                notebook_name=notebook_name,
+                file_path=item.file_path,
+                metadata=item.metadata,
+                notes_markdown=item.notes_markdown,
+                notes_path=item.notes_path,
+                allow_scanned=item.allow_scanned,
+                force_reupload=force_reupload,
+                remote_sources=remote_sources,
+                deadline=deadline,
+            )
+        finally:
+            nb_lock.release()
         res = outcome.result
     except (
         ValidationError,
@@ -605,48 +843,47 @@ def contribute_zotero_document(
     ) as exc:
         raise ToolError(str(exc)) from exc
 
-    # Run follow-up steps outside the main upload try so failures never discard "uploaded".
-    if res.status == "uploaded":
-        if upload_notes_separately and outcome.notes_markdown:
-            ck = item.metadata.citekey or item.metadata.zotero_key or Path(item.file_path).stem
-            try:
-                note_src = rt.client.create_text_source(
-                    notebook_name,
-                    display_name=f"zotero_notes_{ck}.md",
-                    content=build_notes_bundle(
-                        [
-                            {
-                                "citekey": ck,
-                                "title": item.metadata.title,
-                                "authors": item.metadata.authors,
-                                "year": item.metadata.year,
-                                "doi": item.metadata.doi,
-                                "notes_markdown": outcome.notes_markdown,
-                            }
-                        ],
-                        heading=f"Zotero Notes — {ck}",
-                    )
-                    or outcome.notes_markdown,
-                    mime_type="text/markdown",
-                    deadline=deadline,
+    # Run follow-up steps outside the main upload try so failures never discard the outcome.
+    if upload_notes_separately and outcome.notes_markdown:
+        ck = item.metadata.citekey or item.metadata.zotero_key or Path(item.file_path).stem
+        try:
+            note_src = _upload_markdown_content(
+                rt,
+                notebook_name,
+                display_name=f"zotero_notes_{ck}.md",
+                content=build_notes_bundle(
+                    [
+                        {
+                            "citekey": ck,
+                            "title": item.metadata.title,
+                            "authors": item.metadata.authors,
+                            "year": item.metadata.year,
+                            "doi": item.metadata.doi,
+                            "notes_markdown": outcome.notes_markdown,
+                        }
+                    ],
+                    heading=f"Zotero Notes — {ck}",
                 )
-                res.notes_source_name = note_src.name
-            except (AuthError, NotebookAPIError, httpx.HTTPError) as exc:
-                res.notes_error = str(exc)
+                or outcome.notes_markdown,
+                deadline=deadline,
+            )
+            res.notes_source_name = note_src.name
+        except (ValidationError, AuthError, NotebookAPIError, httpx.HTTPError, OSError) as exc:
+            res.notes_error = str(exc)
 
-        if wait_for_active and res.source_name:
-            try:
-                polled = rt.client.wait_for_source(res.source_name, deadline=deadline)
-                res.state = polled.state
-                res.error = polled.error
-            except (AuthError, NotebookAPIError, httpx.HTTPError) as exc:
-                res.status_error = str(exc)
+    if wait_for_active and res.source_name:
+        try:
+            polled = rt.client.wait_for_source(res.source_name, deadline=deadline)
+            res.state = polled.state
+            res.error = polled.error
+        except (AuthError, NotebookAPIError, httpx.HTTPError) as exc:
+            res.status_error = str(exc)
 
     return res
 
 
 @mcp.tool(
-    timeout=300,
+    timeout=None,
     annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
 )
 def contribute_zotero_batch(
@@ -666,14 +903,15 @@ def contribute_zotero_batch(
     if not items:
         raise ToolError("items cannot be empty.")
 
-    deadline = time.monotonic() + _LONG_TOOL_DEADLINE_S
     try:
         rt = _get_runtime()
-        remote_sources = rt.client.list_sources(
-            notebook_name, force_refresh=True, deadline=deadline
-        )
-    except (AuthError, NotebookAPIError, httpx.HTTPError) as exc:
+        deadline = time.monotonic() + rt.settings.upload_timeout_seconds
+    except AuthError as exc:
         raise ToolError(str(exc)) from exc
+
+    nb_lock = rt.get_notebook_lock(notebook_name)
+    remote_sources: list[SourceResource] | None = None
+    seen_epoch = -1
 
     label = "_".join((batch_label or "").strip().split()) or datetime.now(UTC).strftime(
         "%Y%m%d_%H%M"
@@ -683,6 +921,7 @@ def contribute_zotero_batch(
     outcomes: list[BatchItemOutcome] = []
     notes_entries: list[dict] = []
     uploaded_count = 0
+    ledger_updated_count = 0
     abort_reason: str | None = None
 
     for item in items:
@@ -718,34 +957,52 @@ def contribute_zotero_batch(
             max(8.0, est_companion_wait + 8.0) if reserved_companions > 0 else 0.0
         )
         try:
-            ingested = _ingest_single_file(
-                rt,
-                notebook_name=notebook_name,
-                file_path=item.file_path,
-                metadata=item.metadata,
-                notes_markdown=item.notes_markdown,
-                notes_path=item.notes_path,
-                allow_scanned=item.allow_scanned,
-                force_reupload=force_reupload,
-                remote_sources=remote_sources,
-                deadline=item_deadline,
-            )
+            _acquire_lock_bounded(nb_lock, item_deadline, f"ingesting {item.file_path}")
+            try:
+                cur_epoch = rt.get_notebook_epoch(notebook_name)
+                if remote_sources is None or cur_epoch != seen_epoch:
+                    remote_sources = rt.client.list_sources(
+                        notebook_name, force_refresh=True, deadline=item_deadline
+                    )
+                    seen_epoch = rt.get_notebook_epoch(notebook_name)
+                ingested = _ingest_single_file(
+                    rt,
+                    notebook_name=notebook_name,
+                    file_path=item.file_path,
+                    metadata=item.metadata,
+                    notes_markdown=item.notes_markdown,
+                    notes_path=item.notes_path,
+                    allow_scanned=item.allow_scanned,
+                    force_reupload=force_reupload,
+                    remote_sources=remote_sources,
+                    deadline=item_deadline,
+                )
+                seen_epoch = rt.get_notebook_epoch(notebook_name)
+            finally:
+                nb_lock.release()
             r = ingested.result
             if r.status == "uploaded":
                 uploaded_count += 1
-                if ingested.notes_markdown and ingested.metadata_json is not None:
-                    meta = ingested.metadata_json
-                    notes_entries.append(
-                        {
-                            "citekey": meta.get("citekey"),
-                            "display_name": r.display_name,
-                            "title": meta.get("title"),
-                            "authors": meta.get("authors"),
-                            "year": meta.get("year"),
-                            "doi": meta.get("doi"),
-                            "notes_markdown": ingested.notes_markdown,
-                        }
-                    )
+                ledger_updated_count += 1
+            elif ingested.notes_updated or ingested.metadata_updated:
+                ledger_updated_count += 1
+            if (
+                (r.status == "uploaded" or ingested.notes_updated)
+                and ingested.notes_markdown
+                and ingested.metadata_json is not None
+            ):
+                meta = ingested.metadata_json
+                notes_entries.append(
+                    {
+                        "citekey": meta.get("citekey"),
+                        "display_name": r.display_name,
+                        "title": meta.get("title"),
+                        "authors": meta.get("authors"),
+                        "year": meta.get("year"),
+                        "doi": meta.get("doi"),
+                        "notes_markdown": ingested.notes_markdown,
+                    }
+                )
             outcomes.append(
                 BatchItemOutcome(
                     file_path=item.file_path,
@@ -780,35 +1037,53 @@ def contribute_zotero_batch(
             )
 
     companions = CompanionSourcesResult()
-    if uploaded_count > 0 and publish_notes_bundle and notes_entries:
+    if publish_notes_bundle and notes_entries:
         bundle = build_notes_bundle(notes_entries, heading=f"Zotero Notes — {label}")
         if bundle:
             try:
-                src = rt.client.create_text_source(
+                src = _upload_markdown_content(
+                    rt,
                     notebook_name,
                     display_name=f"zotero_notes_{label}.md",
                     content=bundle,
-                    mime_type="text/markdown",
                     deadline=deadline,
                 )
                 companions.notes_source_name = src.name
-            except (AuthError, NotebookAPIError, httpx.HTTPError, OSError) as exc:
+            except (
+                ValidationError,
+                AuthError,
+                NotebookAPIError,
+                httpx.HTTPError,
+                OSError,
+            ) as exc:
                 companions.notes_error = (
                     f"{exc} (Call publish_ledger_manifest with include_all_notes=true "
                     "to publish notes later.)"
                 )
 
-    if uploaded_count > 0 and publish_csv_manifest:
+    if ledger_updated_count > 0 and publish_csv_manifest:
         try:
-            rows = rt.ledger.get_all(notebook_name)
-            src = _upload_csv_string(
-                rt,
-                notebook_name=notebook_name,
-                display_name=f"zotero_index_{label}.csv",
-                csv_text=build_csv_manifest(rows),
-                deadline=deadline,
-            )
-            companions.manifest_source_name = src.name
+            if remote_sources is None:
+                remote_sources = rt.client.list_sources(
+                    notebook_name, force_refresh=True, deadline=deadline
+                )
+            active_remote_names = {
+                s.name for s in remote_sources if s.state not in ("FAILED", "DELETING")
+            }
+            rows = [
+                row
+                for row in rt.ledger.get_all(notebook_name)
+                if row["source_name"] in active_remote_names
+            ]
+            if rows:
+                src = _upload_csv_string(
+                    rt,
+                    notebook_name=notebook_name,
+                    display_name=f"zotero_index_{label}.csv",
+                    csv_text=build_csv_manifest(rows),
+                    deadline=deadline,
+                )
+                companions.manifest_source_name = src.name
         except (
             AuthError,
             NotebookAPIError,
@@ -833,7 +1108,7 @@ def contribute_zotero_batch(
 
 
 @mcp.tool(
-    timeout=300,
+    timeout=None,
     annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
 )
 def publish_ledger_manifest(
@@ -842,12 +1117,22 @@ def publish_ledger_manifest(
     include_all_notes: bool = False,
 ) -> ManifestPublishResult:
     """Upload a consolidated bibliography CSV snapshot (and optional notes bundle) from the local ledger."""
-    deadline = time.monotonic() + _LONG_TOOL_DEADLINE_S
     try:
         rt = _get_runtime()
-        rows = rt.ledger.get_all(notebook_name)
-        if not rows:
+        deadline = time.monotonic() + rt.settings.upload_timeout_seconds
+        all_rows = rt.ledger.get_all(notebook_name)
+        if not all_rows:
             raise ToolError(f"No ledger entries recorded yet for {notebook_name}.")
+
+        remote_sources = rt.client.list_sources(
+            notebook_name, force_refresh=True, deadline=deadline
+        )
+        active_remote_names = {
+            s.name for s in remote_sources if s.state not in ("FAILED", "DELETING")
+        }
+        rows = [r for r in all_rows if r["source_name"] in active_remote_names]
+        if not rows:
+            raise ToolError(f"No active remote sources match the local ledger for {notebook_name}.")
 
         tag = "_".join((label or "").strip().split()) or datetime.now(UTC).strftime("%Y%m%d_%H%M")
         manifest_src = _upload_csv_string(
@@ -873,15 +1158,21 @@ def publish_ledger_manifest(
         bundle = build_notes_bundle(rows, heading=f"Zotero Notes Snapshot — {tag}")
         if bundle:
             try:
-                notes_src = rt.client.create_text_source(
+                notes_src = _upload_markdown_content(
+                    rt,
                     notebook_name,
                     display_name=f"zotero_notes_{tag}.md",
                     content=bundle,
-                    mime_type="text/markdown",
                     deadline=deadline,
                 )
                 notes_source_name = notes_src.name
-            except (AuthError, NotebookAPIError, httpx.HTTPError, OSError) as exc:
+            except (
+                ValidationError,
+                AuthError,
+                NotebookAPIError,
+                httpx.HTTPError,
+                OSError,
+            ) as exc:
                 notes_error = str(exc)
 
     return ManifestPublishResult(
@@ -912,11 +1203,11 @@ def upload_url_or_markdown(
             )
         elif isinstance(source, InlineMarkdownSource):
             check_inline_notes_size(source.content)
-            src = rt.client.create_text_source(
+            src = _upload_markdown_content(
+                rt,
                 notebook_name,
                 display_name,
                 source.content,
-                mime_type="text/markdown",
                 deadline=deadline,
             )
         else:
@@ -930,11 +1221,11 @@ def upload_url_or_markdown(
             )
             if not content:
                 raise ToolError("Markdown file is empty.")
-            src = rt.client.create_text_source(
+            src = _upload_markdown_content(
+                rt,
                 notebook_name,
                 display_name,
                 content,
-                mime_type="text/markdown",
                 deadline=deadline,
             )
 
@@ -948,6 +1239,7 @@ def upload_url_or_markdown(
 
 
 def main() -> None:
+    _configure_utf8_stream(sys.stderr)
     parser = argparse.ArgumentParser(description="Zotero -> Gemini Notebook FastMCP server")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -980,6 +1272,7 @@ def main() -> None:
         sys.exit(2)
 
     if args.doctor:
+        _configure_utf8_stream(sys.stdout)
         report = run_doctor(settings)
         if args.as_json:
             print(json.dumps(report, indent=2))
@@ -988,6 +1281,7 @@ def main() -> None:
         return
 
     if args.auth:
+        _configure_utf8_stream(sys.stdout)
         try:
             path = run_interactive_oauth(settings)
             print(f"Saved OAuth token to {path}", file=sys.stderr)
@@ -997,6 +1291,7 @@ def main() -> None:
         return
 
     if args.smoke_test:
+        _configure_utf8_stream(sys.stdout)
         try:
             rt = _get_runtime()
             nbs = rt.client.list_notebooks()
