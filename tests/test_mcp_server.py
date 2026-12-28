@@ -731,6 +731,12 @@ async def test_publish_manifest_preserves_csv_when_notes_upload_fails(
         metadata={"citekey": "ck1", "title": "Paper"},
         notes_markdown="- Saved note",
     )
+    backend.sources["notebooks/nb1/sources/s1"] = {
+        "name": "notebooks/nb1/sources/s1",
+        "displayName": "ck1 — Paper",
+        "mimeType": "application/pdf",
+        "state": "ACTIVE",
+    }
     backend.fail_next_text_create = True
     async with Client(server.mcp) as client:
         res = _as_dict(
@@ -742,3 +748,257 @@ async def test_publish_manifest_preserves_csv_when_notes_upload_fails(
         assert res["manifest_source_name"].startswith("notebooks/nb1/sources/")
         assert res["notes_source_name"] is None
         assert res["notes_error"] is not None
+
+
+@pytest.mark.asyncio
+async def test_note_named_after_citekey_and_deleting_state_do_not_skip_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _MockNotebookBackend()
+    backend.sources["notebooks/nb1/sources/note1"] = {
+        "name": "notebooks/nb1/sources/note1",
+        "displayName": "smith2021 - notes",
+        "mimeType": "text/markdown",
+        "state": "ACTIVE",
+    }
+    rt = _make_runtime(tmp_path, backend, monkeypatch)
+    monkeypatch.setattr(server, "_runtime", rt)
+    storage = tmp_path / "storage"
+    pdf = make_text_pdf(
+        storage / "smith2021.pdf",
+        text="Smith 2021 PDF body with enough extractable text for OCR layer verification checks.",
+    )
+    async with Client(server.mcp) as client:
+        # Finding 6: markdown note named after citekey must not block PDF upload
+        up = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(pdf),
+                    "metadata": {"citekey": "smith2021", "title": "Paper"},
+                },
+            )
+        )
+        assert up["status"] == "uploaded"
+
+        # Finding 13: DELETING remote copy allows immediate re-upload
+        backend.sources[up["source_name"]]["state"] = "DELETING"
+        reup = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(pdf),
+                    "metadata": {"citekey": "smith2021", "title": "Paper"},
+                },
+            )
+        )
+        assert reup["status"] == "uploaded"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_publishes_notes_updates_metadata_and_handles_shared_and_supp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _MockNotebookBackend()
+    rt = _make_runtime(tmp_path, backend, monkeypatch)
+    monkeypatch.setattr(server, "_runtime", rt)
+    storage = tmp_path / "storage"
+    main_pdf = make_text_pdf(
+        storage / "main.pdf",
+        text="Main paper PDF text with plenty of extractable characters for OCR verification check.",
+    )
+    supp_pdf = make_text_pdf(
+        storage / "supp.pdf",
+        text="Supplementary appendix PDF text with different bytes and plenty of extractable text.",
+    )
+
+    async with Client(server.mcp) as client:
+        # Upload main paper with minimal metadata
+        r_main = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(main_pdf),
+                    "metadata": {"citekey": "smith2021", "title": "Main Paper"},
+                },
+            )
+        )
+        assert r_main["status"] == "uploaded"
+
+        # Finding 9: metadata-only correction on duplicate updates ledger
+        r_meta = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(main_pdf),
+                    "metadata": {
+                        "citekey": "smith2021",
+                        "title": "Main Paper",
+                        "doi": "10.1000/fixed",
+                        "venue": "ICML",
+                        "tags": ["bayesian"],
+                    },
+                },
+            )
+        )
+        assert r_meta["status"] == "skipped_duplicate"
+        row_main = rt.ledger.get_all("notebooks/nb1")[0]
+        assert row_main["doi"] == "10.1000/fixed"
+        assert row_main["venue"] == "ICML"
+
+        # Finding 8: duplicate with new notes publishes via upload_notes_separately
+        r_notes = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(main_pdf),
+                    "metadata": {"citekey": "smith2021", "title": "Main Paper"},
+                    "notes_markdown": "- Brand new highlight",
+                    "upload_notes_separately": True,
+                },
+            )
+        )
+        assert r_notes["status"] == "skipped_duplicate"
+        assert r_notes["notes_captured"] is True
+        assert r_notes["notes_source_name"] is not None
+
+        # Finding 8 (batch): duplicate with new notes joins batch notes bundle
+        b_dup = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_batch",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "batch_label": "notes_only",
+                    "items": [
+                        {
+                            "file_path": str(main_pdf),
+                            "metadata": {"citekey": "smith2021", "title": "Main Paper"},
+                            "notes_markdown": "- Updated batch highlight",
+                        }
+                    ],
+                },
+            )
+        )
+        assert b_dup["uploaded"] == 0
+        assert b_dup["skipped"] == 1
+        assert b_dup["companion_sources"]["notes_source_name"] is not None
+        assert b_dup["companion_sources"]["manifest_source_name"] is not None
+
+        # Finding 4: second attachment with display_name_override uploads cleanly
+        r_supp = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(supp_pdf),
+                    "metadata": {
+                        "citekey": "smith2021",
+                        "title": "Supplement",
+                        "display_name_override": "smith2021 supplement",
+                    },
+                },
+            )
+        )
+        assert r_supp["status"] == "uploaded"
+
+        # Finding 5: second Zotero item sharing main.pdf bytes gets its own ledger row
+        r_chap_b = _as_dict(
+            await client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(main_pdf),
+                    "metadata": {"citekey": "chapB", "title": "Chapter B"},
+                    "notes_markdown": "- Chapter B notes",
+                },
+            )
+        )
+        assert r_chap_b["status"] == "skipped_duplicate"
+        all_rows = rt.ledger.get_all("notebooks/nb1")
+        assert {(r["citekey"], r["display_name_override"]) for r in all_rows} == {
+            ("smith2021", None),
+            ("smith2021", "smith2021 supplement"),
+            ("chapB", None),
+        }
+        chap_b_row = next(r for r in all_rows if r["citekey"] == "chapB")
+        assert chap_b_row["doi"] is None
+
+        # Finding 12: deleting remote supplement excludes it from published manifest
+        backend.sources.pop(r_supp["source_name"])
+        pub = _as_dict(
+            await client.call_tool(
+                "publish_ledger_manifest",
+                {"notebook_name": "notebooks/nb1", "label": "after_del"},
+            )
+        )
+        assert pub["entry_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_uploads_deduplicate_and_oversized_notes_use_resumable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+
+    backend = _MockNotebookBackend()
+    rt = _make_runtime(tmp_path, backend, monkeypatch)
+    monkeypatch.setattr(server, "_runtime", rt)
+    storage = tmp_path / "storage"
+    pdf = make_text_pdf(
+        storage / "concurrent.pdf",
+        text="Concurrent upload PDF with sufficient extractable characters for OCR check.",
+    )
+
+    orig_upload = rt.client.upload_file_resumable
+
+    def slow_upload(*args, **kwargs):
+        time.sleep(0.1)
+        return orig_upload(*args, **kwargs)
+
+    monkeypatch.setattr(rt.client, "upload_file_resumable", slow_upload)
+    async with Client(server.mcp) as client:
+        # Finding 7: overlapping calls upload only once
+        r1, r2 = await asyncio.gather(
+            client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(pdf),
+                    "metadata": {"citekey": "race2026", "title": "Race Paper"},
+                },
+            ),
+            client.call_tool(
+                "contribute_zotero_document",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(pdf),
+                    "metadata": {"citekey": "race2026", "title": "Race Paper"},
+                },
+            ),
+        )
+        statuses = sorted([_as_dict(r1)["status"], _as_dict(r2)["status"]])
+        assert statuses == ["skipped_duplicate", "uploaded"]
+        assert len([u for u in backend.uploads if u["mimeType"] == "application/pdf"]) == 1
+
+        # Finding 3: >1 MB markdown notes use resumable upload instead of inline CreateSource
+        monkeypatch.setattr(rt.client, "upload_file_resumable", orig_upload)
+        big_md = storage / "big_notes.md"
+        big_md.write_text("# Big\n" + ("a" * 1_100_000), encoding="utf-8")
+        big_res = _as_dict(
+            await client.call_tool(
+                "upload_url_or_markdown",
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "display_name": "Big Notes",
+                    "source": {"kind": "local_markdown", "path": str(big_md)},
+                },
+            )
+        )
+        assert big_res["source_name"].startswith("notebooks/nb1/sources/")
+        assert any(u["mimeType"] == "text/markdown" for u in backend.uploads)

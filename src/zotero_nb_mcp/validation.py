@@ -16,11 +16,8 @@ MIME_OVERRIDES = {
     ".markdown": "text/markdown",
     ".txt": "text/plain",
     ".csv": "text/csv",
-    ".tsv": "text/tab-separated-values",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    ".html": "text/html",
-    ".htm": "text/html",
     ".epub": "application/epub+zip",
     ".mp3": "audio/mpeg",
     ".m4a": "audio/mp4",
@@ -31,6 +28,42 @@ MIME_OVERRIDES = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
 }
+
+_MIME_ALIASES = {
+    "audio/mp3": "audio/mpeg",
+    "audio/x-wav": "audio/wav",
+    "image/jpg": "image/jpeg",
+}
+
+
+def normalize_mime_type(mime_type: str | None) -> str | None:
+    if not mime_type:
+        return None
+    base = mime_type.split(";", 1)[0].strip().lower()
+    if not base:
+        return None
+    return _MIME_ALIASES.get(base, base)
+
+
+def mime_types_compatible(
+    upload_mime: str,
+    other_mime: str | None,
+    other_display_name: str | None = None,
+) -> bool:
+    norm_upload = normalize_mime_type(upload_mime) or upload_mime.lower()
+    norm_other = normalize_mime_type(other_mime)
+    if norm_other is not None:
+        if norm_upload == norm_other:
+            return True
+        text_pair = {"text/plain", "text/markdown"}
+        return norm_upload in text_pair and norm_other in text_pair
+    if other_display_name:
+        suffix = Path(other_display_name.strip()).suffix.lower()
+        inferred = MIME_OVERRIDES.get(suffix)
+        if inferred is not None:
+            return mime_types_compatible(norm_upload, inferred, None)
+    return True
+
 
 TEXT_NOTE_EXTENSIONS = frozenset(
     {
@@ -215,9 +248,17 @@ def resolve_local_file(
     suffix = resolved.suffix.lower()
     mime = MIME_OVERRIDES.get(suffix)
     if not mime:
+        hint = ""
+        if suffix in {".html", ".htm"}:
+            hint = (
+                " For web pages, use upload_url_or_markdown with kind='url', "
+                "or convert the snapshot to .md, .txt, or .pdf before uploading."
+            )
+        elif suffix == ".tsv":
+            hint = " Convert the file to .csv or .txt before uploading."
         raise ValidationError(
-            f"Unsupported file extension {suffix or '(none)'!r} for {resolved.name}. "
-            f"Supported extensions: {', '.join(sorted(MIME_OVERRIDES))}."
+            f"Unsupported file extension {suffix or '(none)'!r} for {resolved.name}."
+            f"{hint} Supported extensions: {', '.join(sorted(MIME_OVERRIDES))}."
         )
     return resolved, size, mime
 

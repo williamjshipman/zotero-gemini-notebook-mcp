@@ -24,6 +24,8 @@ ADC_SCOPES = (
 
 # Official REST UploadSource cap is 200 MiB (209,715,200 bytes)
 MAX_FILE_BYTES = 200 * 1024 * 1024
+# Official REST CreateSource inline textContent cap is 1,000,000 bytes (1 MB decimal)
+MAX_INLINE_TEXT_BYTES = 1_000_000
 MAX_NOTES_BYTES = 5 * 1024 * 1024
 MAX_DISPLAY_NAME = 500
 CHUNK_GRANULARITY = 256 * 1024
@@ -35,7 +37,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="ZOTERO_NB_",
         env_file=USER_ENV_FILE.expanduser(),
-        env_file_encoding="utf-8",
+        env_file_encoding="utf-8-sig",
         env_ignore_empty=True,
         extra="ignore",
         validate_default=True,
@@ -76,6 +78,15 @@ class Settings(BaseSettings):
     pdf_check_pages: int = Field(default=5, ge=1, le=50)
     pdf_min_chars: int = Field(default=50, ge=1)
     chunk_size: int = Field(default=DEFAULT_CHUNK_SIZE, ge=CHUNK_GRANULARITY)
+    upload_timeout_seconds: float = Field(
+        default=270.0,
+        ge=30.0,
+        le=3600.0,
+        validation_alias=AliasChoices(
+            "ZOTERO_NB_UPLOAD_TIMEOUT_S",
+            "ZOTERO_NB_UPLOAD_TIMEOUT_SECONDS",
+        ),
+    )
 
     @model_validator(mode="wrap")
     @classmethod
