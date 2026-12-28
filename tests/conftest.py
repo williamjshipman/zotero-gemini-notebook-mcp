@@ -46,10 +46,9 @@ def make_text_pdf(
         out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
 
     out.extend(
-        (
-            f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\n"
-            f"startxref\n{xref_pos}\n%%EOF\n"
-        ).encode("ascii")
+        (f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").encode(
+            "ascii"
+        )
     )
     path.write_bytes(bytes(out))
     return path

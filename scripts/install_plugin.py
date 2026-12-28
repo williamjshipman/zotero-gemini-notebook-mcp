@@ -18,9 +18,10 @@ import tempfile
 import time
 import uuid
 import zipfile
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 PLUGIN_NAME = "zotero-gemini-notebook"
 MARKETPLACE_NAME = "zotero-notebook-plugins"
@@ -161,7 +162,7 @@ def _backup_file(path: Path, dry_run: bool) -> Path | None:
         return None
     primary = path.with_name(path.name + ".bak")
     if primary.exists():
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
         backup = path.with_name(f"{path.name}.{ts}.bak")
     else:
         backup = primary
@@ -202,9 +203,7 @@ def _write_json(path: Path, payload: dict[str, Any], dry_run: bool) -> None:
         except OSError:
             orig_mode = None
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
-    )
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -341,9 +340,7 @@ def _update_env_file(
     if env_path.is_file():
         existing_lines = env_path.read_text(encoding="utf-8").splitlines()
 
-    existing_keys = {
-        key for line in existing_lines if (key := _parse_env_key(line)) is not None
-    }
+    existing_keys = {key for line in existing_lines if (key := _parse_env_key(line)) is not None}
 
     updates: dict[str, str] = {}
     if allowed_roots:
@@ -474,9 +471,7 @@ def _export_skill_zips(repo_root: Path, out_dir: Path, dry_run: bool) -> list[Pa
     return built
 
 
-def _codex_mcp_registered(
-    codex_exe: str, plugin_dest: Path, cli_runner: CliRunner
-) -> bool:
+def _codex_mcp_registered(codex_exe: str, plugin_dest: Path, cli_runner: CliRunner) -> bool:
     check = cli_runner([codex_exe, "mcp", "get", PLUGIN_NAME])
     if check.returncode != 0:
         return False
@@ -669,9 +664,7 @@ def _install_claude_desktop(
         uv_command = shutil.which("uv") or "uv"
     merged_env: dict[str, str] = {}
     if isinstance(existing_entry.get("env"), dict):
-        merged_env.update(
-            {str(k): str(v) for k, v in existing_entry["env"].items()}
-        )
+        merged_env.update({str(k): str(v) for k, v in existing_entry["env"].items()})
     if allowed_roots:
         merged_env["ZOTERO_NB_ALLOWED_ROOTS"] = allowed_roots
     if gcp_project:
@@ -739,9 +732,13 @@ def install_targets(
                     dry_run=dry_run,
                 )
             elif target == "antigravity":
-                _copy_plugin(repo_root, home / ".gemini" / "config" / "plugins" / PLUGIN_NAME, dry_run)
+                _copy_plugin(
+                    repo_root, home / ".gemini" / "config" / "plugins" / PLUGIN_NAME, dry_run
+                )
             elif target == "cursor":
-                _copy_plugin(repo_root, home / ".cursor" / "plugins" / "local" / PLUGIN_NAME, dry_run)
+                _copy_plugin(
+                    repo_root, home / ".cursor" / "plugins" / "local" / PLUGIN_NAME, dry_run
+                )
             elif target == "codex":
                 _install_codex(
                     repo_root,
@@ -815,7 +812,22 @@ def main() -> None:
         default=Path(__file__).resolve().parent.parent,
         help="Repository root directory.",
     )
+    parser.add_argument(
+        "--export-skill-zips",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="Export Claude Desktop skill .zip archives to DIR and exit without touching $HOME.",
+    )
     args = parser.parse_args()
+
+    if args.export_skill_zips is not None:
+        _export_skill_zips(
+            args.repo_root.resolve(),
+            args.export_skill_zips.resolve(),
+            args.dry_run,
+        )
+        return
 
     use_env_appdata = args.home is None
     home = args.home if args.home is not None else Path.home()

@@ -175,9 +175,26 @@ All installed plugin hosts automatically read persistent user settings from `~/.
 
 ```bash
 uv sync
+uv run ruff check src scripts tests
+uv run ruff format --check src scripts tests
+uv run ty check src scripts
+uv run python scripts/check_versions.py
 uv run pytest -v
 uv run python scripts/build_mcpb.py
 uv run zotero-nb-mcp --help
+```
+
+### CI/CD & Releases
+
+- **CI (`.github/workflows/ci.yml`):** runs on every push and PR to `main` — lockfile check (`uv lock --check`), `ruff check`, `ruff format --check`, `ty check`, manifest version parity (`scripts/check_versions.py`), `pytest` across **Ubuntu and Windows (Python 3.11 & 3.12)**, plus wheel/sdist/`.mcpb`/skill-zip build verification and an isolated wheel `--doctor` smoke test.
+- **Releases (`.github/workflows/release.yml`):** runs on `v*.*.*` tags (or manual `workflow_dispatch` dry-runs) — verifies all checks across **Ubuntu & Windows (3.11, 3.12) + macOS (3.12)** and checks tag-to-manifest version parity, then publishes a GitHub Release with wheel, sdist, `.mcpb`, Claude Desktop skill `.zip` archives, and `SHA256SUMS.txt`. Tags containing `-` (e.g., `v0.3.0-rc1`) are published as pre-releases.
+- **Dependency updates (`.github/dependabot.yml`):** weekly PRs for `github-actions` and `uv`.
+
+To cut a release, bump the version across all 8 files verified by `scripts/check_versions.py`, commit, and push a matching tag:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 ## License

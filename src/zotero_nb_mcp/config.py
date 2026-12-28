@@ -4,7 +4,14 @@ import os
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import AliasChoices, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 API_BASE = "https://notebook.googleapis.com/v1"
@@ -72,7 +79,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="wrap")
     @classmethod
-    def _capture_raw_roots(cls, data: object, handler: object) -> Settings:
+    def _capture_raw_roots(
+        cls,
+        data: object,
+        handler: ModelWrapValidatorHandler[Settings],
+    ) -> Settings:
         raw_entries: list[Path] = []
         if isinstance(data, dict) and "allowed_roots" in data:
             val = data["allowed_roots"]
@@ -86,8 +97,10 @@ class Settings(BaseSettings):
                 try:
                     raw_entries.append(Path(os.path.normpath(str(Path(item).expanduser()))))
                 except (OSError, RuntimeError) as exc:
-                    raise ValueError(f"Invalid path in ZOTERO_NB_ALLOWED_ROOTS ({item!r}): {exc}") from exc
-        instance: Settings = handler(data)  # type: ignore[operator]
+                    raise ValueError(
+                        f"Invalid path in ZOTERO_NB_ALLOWED_ROOTS ({item!r}): {exc}"
+                    ) from exc
+        instance: Settings = handler(data)
         instance._raw_allowed_roots = tuple(dict.fromkeys(raw_entries))
         return instance
 
@@ -105,20 +118,16 @@ class Settings(BaseSettings):
             try:
                 return Path(entry).expanduser().resolve()
             except (OSError, RuntimeError) as exc:
-                raise ValueError(f"Invalid path in ZOTERO_NB_ALLOWED_ROOTS ({entry!r}): {exc}") from exc
+                raise ValueError(
+                    f"Invalid path in ZOTERO_NB_ALLOWED_ROOTS ({entry!r}): {exc}"
+                ) from exc
 
         if isinstance(value, str):
             return tuple(
-                _resolve_one(entry.strip())
-                for entry in value.split(os.pathsep)
-                if entry.strip()
+                _resolve_one(entry.strip()) for entry in value.split(os.pathsep) if entry.strip()
             )
         if isinstance(value, (list, tuple)):
-            return tuple(
-                _resolve_one(str(entry).strip())
-                for entry in value
-                if str(entry).strip()
-            )
+            return tuple(_resolve_one(str(entry).strip()) for entry in value if str(entry).strip())
         return value
 
     @field_validator("token_path", "ledger_db_path", "client_secret_path", mode="after")
@@ -159,9 +168,7 @@ class Settings(BaseSettings):
             candidates.append(self.client_secret_path)
         appdata = os.environ.get("APPDATA")
         if appdata:
-            candidates.append(
-                Path(appdata) / "gcloud" / "application_default_credentials.json"
-            )
+            candidates.append(Path(appdata) / "gcloud" / "application_default_credentials.json")
         gac = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
         if gac and gac.strip():
             candidates.append(Path(gac.strip()).expanduser())

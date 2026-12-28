@@ -112,9 +112,7 @@ def _sleep_bounded(delay: float, *, deadline: float | None = None) -> None:
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or delay >= remaining:
-            raise NotebookAPIError(
-                "Retry backoff would exceed tool timeout; retry shortly."
-            )
+            raise NotebookAPIError("Retry backoff would exceed tool timeout; retry shortly.")
     time.sleep(max(0.0, delay))
 
 
@@ -177,17 +175,13 @@ def _parse_uploaded_source(resp: httpx.Response) -> SourceResource:
     try:
         payload = resp.json()
     except ValueError as exc:
-        raise NotebookAPIError(
-            "Upload completed, but response body was not valid JSON."
-        ) from exc
+        raise NotebookAPIError("Upload completed, but response body was not valid JSON.") from exc
     if isinstance(payload, dict) and isinstance(payload.get("source"), dict):
         payload = payload["source"]
     try:
         return SourceResource.model_validate(payload)
     except PydanticValidationError as exc:
-        raise NotebookAPIError(
-            f"Unexpected UploadSource response schema: {exc}"
-        ) from exc
+        raise NotebookAPIError(f"Unexpected UploadSource response schema: {exc}") from exc
 
 
 class GeminiNotebookClient:
@@ -286,7 +280,7 @@ class GeminiNotebookClient:
                 )
                 if not safe_to_retry or attempt >= max_retries:
                     raise NotebookAPIError(f"Network error calling {url}: {exc}") from exc
-                sleep_s = min(MAX_RETRY_DELAY_S, (2 ** attempt) + random.uniform(0.1, 0.8))
+                sleep_s = min(MAX_RETRY_DELAY_S, (2**attempt) + random.uniform(0.1, 0.8))
                 _sleep_bounded(sleep_s, deadline=deadline)
                 attempt += 1
                 continue
@@ -294,22 +288,16 @@ class GeminiNotebookClient:
             if resp.status_code == 401 and not refreshed_after_401:
                 refreshed_after_401 = True
                 try:
-                    pending_headers = self._auth.get_headers(
-                        force_refresh=True, deadline=deadline
-                    )
+                    pending_headers = self._auth.get_headers(force_refresh=True, deadline=deadline)
                 except TypeError:
                     pending_headers = self._auth.get_headers(force_refresh=True)
                 continue
 
-            retryable_codes = (
-                (429, 500, 502, 503, 504) if idempotent else (429, 503)
-            )
+            retryable_codes = (429, 500, 502, 503, 504) if idempotent else (429, 503)
             if resp.status_code in retryable_codes and attempt < max_retries:
                 delay = _parse_retry_delay(resp)
                 if delay is None:
-                    delay = min(
-                        MAX_RETRY_DELAY_S, (2 ** attempt) + random.uniform(0.2, 1.0)
-                    )
+                    delay = min(MAX_RETRY_DELAY_S, (2**attempt) + random.uniform(0.2, 1.0))
                 logger.warning(
                     "Transient %s on %s %s; retrying in %.2fs (attempt %d/%d)",
                     resp.status_code,
@@ -339,9 +327,7 @@ class GeminiNotebookClient:
             params: dict[str, Any] = {"pageSize": 100}
             if page_token:
                 params["pageToken"] = page_token
-            resp = self._request(
-                "GET", f"{API_BASE}/notebooks", params=params, deadline=deadline
-            )
+            resp = self._request("GET", f"{API_BASE}/notebooks", params=params, deadline=deadline)
             page = _parse_model(resp, NotebookListResponse)
             results.extend(page.notebooks)
             page_token = page.next_page_token
@@ -396,9 +382,7 @@ class GeminiNotebookClient:
             self._sources_cache[notebook_name] = (time.monotonic(), results)
         return list(results)
 
-    def get_source(
-        self, source_name: str, *, deadline: float | None = None
-    ) -> SourceResource:
+    def get_source(self, source_name: str, *, deadline: float | None = None) -> SourceResource:
         resp = self._request("GET", f"{API_BASE}/{source_name}", deadline=deadline)
         return _parse_model(resp, SourceResource)
 
@@ -481,9 +465,7 @@ class GeminiNotebookClient:
         )
         upload_url = start_resp.headers.get("X-Goog-Upload-URL")
         if not upload_url:
-            raise NotebookAPIError(
-                "Upload session started without an X-Goog-Upload-URL header."
-            )
+            raise NotebookAPIError("Upload session started without an X-Goog-Upload-URL header.")
 
         granularity_raw = start_resp.headers.get("X-Goog-Upload-Chunk-Granularity", "0")
         try:
@@ -512,14 +494,14 @@ class GeminiNotebookClient:
                             f"Upload status query failed after retries for {file_path.name}: {q_exc}"
                         ) from q_exc
                     chunk_retries += 1
-                    _sleep_bounded(min(20.0, 2 ** chunk_retries), deadline=deadline)
+                    _sleep_bounded(min(20.0, 2**chunk_retries), deadline=deadline)
                 except NotebookAPIError as q_err:
                     retryable_q = q_err.status_code is not None and (
                         q_err.status_code in (408, 429) or q_err.status_code >= 500
                     )
                     if retryable_q and chunk_retries < max_chunk_retries:
                         chunk_retries += 1
-                        _sleep_bounded(min(20.0, 2 ** chunk_retries), deadline=deadline)
+                        _sleep_bounded(min(20.0, 2**chunk_retries), deadline=deadline)
                         continue
                     raise
 
@@ -527,9 +509,7 @@ class GeminiNotebookClient:
             target = display_name[:500].strip()
             matches = [
                 s
-                for s in self.list_sources(
-                    notebook_name, force_refresh=True, deadline=deadline
-                )
+                for s in self.list_sources(notebook_name, force_refresh=True, deadline=deadline)
                 if s.state != "FAILED"
                 and s.name not in preexisting
                 and (s.display_name or "").strip() == target
@@ -551,11 +531,7 @@ class GeminiNotebookClient:
                     f"Upload interrupted and retries exhausted for {file_path.name}: {err_hint}"
                 )
             chunk_retries += 1
-            delay = (
-                retry_delay
-                if retry_delay is not None
-                else min(20.0, 2 ** chunk_retries)
-            )
+            delay = retry_delay if retry_delay is not None else min(20.0, 2**chunk_retries)
             _sleep_bounded(delay, deadline=deadline)
             status, received, final_resp = _recover_offset()
             if status == "cancelled":
@@ -631,9 +607,7 @@ class GeminiNotebookClient:
                 headers = {
                     "Content-Length": str(len(chunk)),
                     "X-Goog-Upload-Offset": str(offset),
-                    "X-Goog-Upload-Command": (
-                        "upload, finalize" if is_last else "upload"
-                    ),
+                    "X-Goog-Upload-Command": ("upload, finalize" if is_last else "upload"),
                 }
                 try:
                     resp = self._http.post(

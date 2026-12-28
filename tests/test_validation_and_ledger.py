@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 
 import pytest
+from conftest import make_blank_pdf, make_encrypted_pdf, make_text_pdf
 from pypdf import PdfWriter
 
 from zotero_nb_mcp.ledger import (
@@ -23,8 +24,6 @@ from zotero_nb_mcp.validation import (
     sha256_file,
     verify_pdf_text_layer,
 )
-
-from conftest import make_blank_pdf, make_encrypted_pdf, make_text_pdf
 
 
 def test_resolve_local_file_sandboxing_and_fail_closed(tmp_path: Path) -> None:
@@ -86,7 +85,9 @@ def test_resolve_local_file_sandboxing_and_fail_closed(tmp_path: Path) -> None:
     assert res_link == real_pdf.resolve()
 
     # Extended-length Windows drive prefix (\\?\C:\...) should not be misclassified as UNC
-    if str(good).startswith(("C:", "D:", "c:", "d:")) or (len(str(good)) >= 3 and str(good)[1:3] == ":\\"):
+    if str(good).startswith(("C:", "D:", "c:", "d:")) or (
+        len(str(good)) >= 3 and str(good)[1:3] == ":\\"
+    ):
         res_ext, _, _ = resolve_local_file(
             f"\\\\?\\{good}",
             (allowed.resolve(),),
@@ -208,7 +209,9 @@ def test_format_display_name_and_load_notes(tmp_path: Path) -> None:
     assert format_display_name(p, citekey="smith2021") == "smith2021.pdf"
     assert format_display_name(p, title="Only Title") == "Only Title"
     assert format_display_name(p) == "orig.PDF"
-    assert format_display_name(p, citekey="k", title="t", override=" Custom  Title ") == "Custom Title"
+    assert (
+        format_display_name(p, citekey="k", title="t", override=" Custom  Title ") == "Custom Title"
+    )
 
     note_file = tmp_path / "note.md"
     note_file.write_text("  Highlighted passage  \n", encoding="utf-8")

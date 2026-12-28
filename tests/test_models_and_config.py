@@ -194,9 +194,7 @@ def test_batch_item_notes_mutual_exclusion() -> None:
     assert item2.notes_path is None
 
 
-def test_settings_env_aliases_and_defaults(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_settings_env_aliases_and_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for var in [
         "ZOTERO_NB_ALLOWED_ROOTS",
         "ZOTERO_NB_TOKEN_PATH",

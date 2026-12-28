@@ -1,0 +1,150 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run verification and build without publishing a release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.11"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify uv.lock is up to date
+        run: uv lock --check
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check src scripts tests
+
+      - name: Ruff format check
+        run: uv run ruff format --check src scripts tests
+
+      - name: Static type check (ty)
+        run: uv run ty check src scripts
+
+      - name: Verify manifest version parity
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            uv run python scripts/check_versions.py --tag "${GITHUB_REF_NAME}"
+          else
+            uv run python scripts/check_versions.py
+          fi
+
+      - name: Run pytest
+        run: uv run pytest -v
+
+  build:
+    name: Build release assets
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Build wheel, sdist, MCPB, and skill zips
+        shell: bash
+        run: |
+          rm -rf dist
+          uv build
+          uv run python scripts/build_mcpb.py
+          uv run python scripts/install_plugin.py --export-skill-zips dist
+
+      - name: Smoke test built wheel in isolated environment
+        shell: bash
+        run: |
+          wheel=$(ls dist/*.whl)
+          uv run --isolated --no-project --with "$wheel" zotero-nb-mcp --doctor --json
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          dist = Path("dist")
+          lines = []
+          for path in sorted(
+              p for p in dist.iterdir()
+              if p.is_file() and not p.name.startswith(".") and p.name != "SHA256SUMS.txt"
+          ):
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              lines.append(f"{digest}  {path.name}")
+          (dist / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          extra_args=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            extra_args+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/*.whl dist/*.tar.gz dist/*.mcpb dist/*.zip dist/SHA256SUMS.txt \
+            --generate-notes \
+            --verify-tag \
+            "${extra_args[@]}"

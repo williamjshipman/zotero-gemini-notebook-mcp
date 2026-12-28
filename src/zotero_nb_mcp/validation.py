@@ -149,21 +149,15 @@ def _validate_and_resolve_path(
             if _is_unc_path(str(root), root) and root.drive
         }
         if not cand_drive or cand_drive not in allowed_unc_drives:
-            raise ValidationError(
-                "Access denied: path is outside ZOTERO_NB_ALLOWED_ROOTS."
-            )
+            raise ValidationError("Access denied: path is outside ZOTERO_NB_ALLOWED_ROOTS.")
 
     if not candidate.is_absolute():
-        raise ValidationError(
-            f"file_path must be an absolute path (got {raw_path!r})."
-        )
+        raise ValidationError(f"file_path must be an absolute path (got {raw_path!r}).")
 
     # Lexical containment check BEFORE touching the filesystem (prevents oracle & UNC probes)
     lexical = Path(os.path.normpath(str(candidate)))
     if not _is_under_any_root(lexical, pre_roots):
-        raise ValidationError(
-            "Access denied: path is outside ZOTERO_NB_ALLOWED_ROOTS."
-        )
+        raise ValidationError("Access denied: path is outside ZOTERO_NB_ALLOWED_ROOTS.")
 
     if _is_sensitive_path(lexical, denied_paths):
         raise ValidationError(
@@ -178,9 +172,7 @@ def _validate_and_resolve_path(
         raise ValidationError(f"Unable to resolve path {raw_path!r}: {exc}") from exc
 
     if not _is_under_any_root(resolved, allowed_roots):
-        raise ValidationError(
-            "Access denied: path is outside ZOTERO_NB_ALLOWED_ROOTS."
-        )
+        raise ValidationError("Access denied: path is outside ZOTERO_NB_ALLOWED_ROOTS.")
 
     if _is_sensitive_path(resolved, denied_paths):
         raise ValidationError(

@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 # Prevent FastMCP from loading FASTMCP_* overrides (e.g., FASTMCP_TRANSPORT=http)
@@ -134,6 +134,7 @@ def prompt_zotero_notebook_setup() -> str:
     """Setup, OAuth authentication, and troubleshooting guide for Zotero Notebook Bridge."""
     return _load_bundled_doc("skills/zotero-notebook-setup/SKILL.md", _FALLBACK_SETUP_SKILL)
 
+
 _SHORT_TOOL_DEADLINE_S = 52.0
 _LONG_TOOL_DEADLINE_S = 270.0
 
@@ -243,9 +244,7 @@ def _upload_csv_string(
     deadline: float | None = None,
 ) -> SourceResource:
     # Write raw UTF-8 bytes so Windows does not translate \r\n into \r\r\n.
-    with tempfile.NamedTemporaryFile(
-        mode="wb", suffix=".csv", delete=False
-    ) as tmp:
+    with tempfile.NamedTemporaryFile(mode="wb", suffix=".csv", delete=False) as tmp:
         tmp.write(csv_text.encode("utf-8"))
         tmp_path = Path(tmp.name)
     try:
@@ -267,14 +266,10 @@ def _find_remote_duplicate(
     metadata: ZoteroMetadata,
 ) -> SourceResource | None:
     target = " ".join(display_name.split()).lower()
-    has_strong_id = bool(
-        metadata.citekey or metadata.zotero_key or metadata.display_name_override
-    )
+    has_strong_id = bool(metadata.citekey or metadata.zotero_key or metadata.display_name_override)
     for src in active_remote_sources:
         existing_name = " ".join((src.display_name or "").split())
-        if metadata.citekey and citekey_matches_source_name(
-            metadata.citekey, existing_name
-        ):
+        if metadata.citekey and citekey_matches_source_name(metadata.citekey, existing_name):
             return src
         if has_strong_id and existing_name.lower() == target:
             return src
@@ -473,8 +468,7 @@ def list_notebooks() -> NotebookListResult:
         return NotebookListResult(
             count=len(notebooks),
             notebooks=[
-                NotebookSummary(name=n.name, display_name=n.display_name)
-                for n in notebooks
+                NotebookSummary(name=n.name, display_name=n.display_name) for n in notebooks
             ],
         )
     except (AuthError, NotebookAPIError, httpx.HTTPError) as exc:
@@ -681,9 +675,8 @@ def contribute_zotero_batch(
     except (AuthError, NotebookAPIError, httpx.HTTPError) as exc:
         raise ToolError(str(exc)) from exc
 
-    label = (
-        "_".join((batch_label or "").strip().split())
-        or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M")
+    label = "_".join((batch_label or "").strip().split()) or datetime.now(UTC).strftime(
+        "%Y%m%d_%H%M"
     )
 
     reserved_companions = int(bool(publish_csv_manifest)) + int(bool(publish_notes_bundle))
@@ -856,10 +849,7 @@ def publish_ledger_manifest(
         if not rows:
             raise ToolError(f"No ledger entries recorded yet for {notebook_name}.")
 
-        tag = (
-            "_".join((label or "").strip().split())
-            or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M")
-        )
+        tag = "_".join((label or "").strip().split()) or datetime.now(UTC).strftime("%Y%m%d_%H%M")
         manifest_src = _upload_csv_string(
             rt,
             notebook_name=notebook_name,

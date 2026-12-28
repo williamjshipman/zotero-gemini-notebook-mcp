@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from conftest import FakeTokenManager, make_blank_pdf, make_text_pdf
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
@@ -18,16 +19,12 @@ from zotero_nb_mcp.client import GeminiNotebookClient
 from zotero_nb_mcp.config import CHUNK_GRANULARITY, Settings
 from zotero_nb_mcp.ledger import IngestionLedger
 
-from conftest import FakeTokenManager, make_blank_pdf, make_text_pdf
-
 
 class _MockNotebookBackend:
     """In-memory fake for notebook.googleapis.com REST + resumable upload endpoints."""
 
     def __init__(self) -> None:
-        self.notebooks: list[dict] = [
-            {"name": "notebooks/nb1", "displayName": "Existing NB"}
-        ]
+        self.notebooks: list[dict] = [{"name": "notebooks/nb1", "displayName": "Existing NB"}]
         self.sources: dict[str, dict] = {}
         self._seq = 0
         self._sessions: dict[str, dict] = {}
@@ -120,9 +117,7 @@ class _MockNotebookBackend:
         if path.startswith("/v1/notebooks/") and path.endswith("/sources"):
             nb_name = path.removeprefix("/v1/").removesuffix("/sources")
             if method == "GET":
-                matching = [
-                    s for name, s in self.sources.items() if name.startswith(f"{nb_name}/")
-                ]
+                matching = [s for name, s in self.sources.items() if name.startswith(f"{nb_name}/")]
                 return httpx.Response(200, json={"sources": matching})
             if method == "POST":
                 body = json.loads(request.content.decode("utf-8"))
@@ -234,7 +229,9 @@ async def test_mcp_tool_discovery_and_basic_tools(
         prompt_names = {p.name for p in prompts}
         assert {"zotero_notebook_sync", "zotero_notebook_setup"}.issubset(prompt_names)
         sync_prompt = await client.get_prompt("zotero_notebook_sync")
-        assert sync_prompt.messages and "contribute_zotero_batch" in str(sync_prompt.messages[0].content)
+        assert sync_prompt.messages and "contribute_zotero_batch" in str(
+            sync_prompt.messages[0].content
+        )
 
         nbs = _as_dict(await client.call_tool("list_notebooks", {}))
         assert nbs["count"] == 1
@@ -492,13 +489,21 @@ async def test_remote_duplicate_upserted_into_empty_ledger_and_same_title_not_sk
         r1 = _as_dict(
             await client.call_tool(
                 "contribute_zotero_document",
-                {"notebook_name": "notebooks/nb1", "file_path": str(ed1), "metadata": {"title": "Editorial"}},
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(ed1),
+                    "metadata": {"title": "Editorial"},
+                },
             )
         )
         r2 = _as_dict(
             await client.call_tool(
                 "contribute_zotero_document",
-                {"notebook_name": "notebooks/nb1", "file_path": str(ed2), "metadata": {"title": "Editorial"}},
+                {
+                    "notebook_name": "notebooks/nb1",
+                    "file_path": str(ed2),
+                    "metadata": {"title": "Editorial"},
+                },
             )
         )
         assert r1["status"] == "uploaded"
@@ -737,4 +742,3 @@ async def test_publish_manifest_preserves_csv_when_notes_upload_fails(
         assert res["manifest_source_name"].startswith("notebooks/nb1/sources/")
         assert res["notes_source_name"] is None
         assert res["notes_error"] is not None
-

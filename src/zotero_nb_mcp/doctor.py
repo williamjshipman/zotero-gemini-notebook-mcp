@@ -6,17 +6,14 @@ import platform
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 from .config import ADC_SCOPES, USER_ENV_FILE, Settings
 
 _PREF_RE = re.compile(
     r'user_pref\(\s*"(extensions\.zotero\.(?:dataDir|baseAttachmentPath))"\s*,\s*"((?:\\.|[^"\\])*)"\s*\)\s*;'
 )
-_ADC_LOGIN_CMD = (
-    'gcloud auth application-default login '
-    f'--scopes="{",".join(ADC_SCOPES)}"'
-)
+_ADC_LOGIN_CMD = f'gcloud auth application-default login --scopes="{",".join(ADC_SCOPES)}"'
 
 
 def _unescape_js_string(raw: str) -> str:
@@ -75,6 +72,24 @@ def _detect_adc(base_home: Path, roaming: Path, *, allow_env: bool) -> Path | No
         return default_adc.resolve() if default_adc.is_file() else None
     except OSError:
         return None
+
+
+@overload
+def discover_zotero_roots(
+    home: Path | None = None,
+    appdata: Path | None = None,
+    *,
+    include_warnings: Literal[False] = False,
+) -> list[Path]: ...
+
+
+@overload
+def discover_zotero_roots(
+    home: Path | None = None,
+    appdata: Path | None = None,
+    *,
+    include_warnings: Literal[True],
+) -> tuple[list[Path], list[str]]: ...
 
 
 def discover_zotero_roots(

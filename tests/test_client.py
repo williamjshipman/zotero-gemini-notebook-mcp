@@ -6,12 +6,11 @@ from pathlib import Path
 
 import httpx
 import pytest
+from conftest import FakeTokenManager
 
 from zotero_nb_mcp.auth import AuthError, TokenManager, _write_secure_token
-from zotero_nb_mcp.client import GeminiNotebookClient, MAX_RETRY_DELAY_S, NotebookAPIError
+from zotero_nb_mcp.client import MAX_RETRY_DELAY_S, GeminiNotebookClient, NotebookAPIError
 from zotero_nb_mcp.config import CHUNK_GRANULARITY, Settings
-
-from conftest import FakeTokenManager
 
 
 def _has_header(headers: httpx.Headers, name: str) -> bool:
@@ -107,10 +106,10 @@ def test_non_idempotent_post_does_not_retry_read_timeout_or_500() -> None:
     for mode in ("read_timeout", "http_500"):
         calls = 0
 
-        def handler(request: httpx.Request) -> httpx.Response:
+        def handler(request: httpx.Request, _mode: str = mode) -> httpx.Response:
             nonlocal calls
             calls += 1
-            if mode == "read_timeout":
+            if _mode == "read_timeout":
                 raise httpx.ReadTimeout("timed out after send", request=request)
             return httpx.Response(500, json={"error": {"message": "boom"}})
 
@@ -280,7 +279,9 @@ def test_resumable_upload_query_retries_and_cancelled_and_empty_final(
 
     c1 = GeminiNotebookClient(FakeTokenManager())
     c1._http = httpx.Client(transport=httpx.MockTransport(handler_empty_final))
-    src = c1.upload_file_resumable("notebooks/nb1", payload_file, "application/pdf", "doc.pdf", 1024)
+    src = c1.upload_file_resumable(
+        "notebooks/nb1", payload_file, "application/pdf", "doc.pdf", 1024
+    )
     assert src.name == "notebooks/nb1/sources/found-1"
 
     # 2. Cancelled session raises NotebookAPIError immediately
@@ -326,7 +327,18 @@ def test_token_manager_reloads_external_token_and_scopes_gcp_project(
     before_mode = existing_parent.stat().st_mode if os.name == "posix" else None
 
     token_path = existing_parent / "token.json"
-    _write_secure_token(token_path, json.dumps({"token": "t1", "refresh_token": "r1", "client_id": "c", "client_secret": "s", "token_uri": "https://oauth2.googleapis.com/token"}))
+    _write_secure_token(
+        token_path,
+        json.dumps(
+            {
+                "token": "t1",
+                "refresh_token": "r1",
+                "client_id": "c",
+                "client_secret": "s",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        ),
+    )
     if os.name == "posix" and before_mode is not None:
         assert existing_parent.stat().st_mode == before_mode
 
@@ -340,13 +352,16 @@ def test_token_manager_reloads_external_token_and_scopes_gcp_project(
     assert settings.gcp_project_id is None
 
     tm = TokenManager(settings)
+
     # Use a simple valid fake credential loader to avoid network expiry checks
     class _Cred:
         def __init__(self, tok: str) -> None:
             self.token = tok
             self.valid = True
+
         def refresh(self, req: object) -> None:
             pass
+
         def to_json(self) -> str:
             return json.dumps({"token": self.token})
 
@@ -413,7 +428,6 @@ def test_elapsed_deadline_aborts_before_sending_and_caps_timeout(tmp_path: Path)
     assert called is False
 
     seen_timeouts: list[httpx.Timeout] = []
-    orig_req = client._http.request
 
     def spy_request(method: str, url: str, **kwargs):
         seen_timeouts.append(kwargs["timeout"])
@@ -444,9 +458,21 @@ def test_empty_final_excludes_failed_and_preexisting_sources(
             200,
             json={
                 "sources": [
-                    {"name": "notebooks/nb1/sources/old-failed", "displayName": "doc.pdf", "state": "FAILED"},
-                    {"name": "notebooks/nb1/sources/old-active", "displayName": "doc.pdf", "state": "ACTIVE"},
-                    {"name": "notebooks/nb1/sources/brand-new", "displayName": "doc.pdf", "state": "PROCESSING"},
+                    {
+                        "name": "notebooks/nb1/sources/old-failed",
+                        "displayName": "doc.pdf",
+                        "state": "FAILED",
+                    },
+                    {
+                        "name": "notebooks/nb1/sources/old-active",
+                        "displayName": "doc.pdf",
+                        "state": "ACTIVE",
+                    },
+                    {
+                        "name": "notebooks/nb1/sources/brand-new",
+                        "displayName": "doc.pdf",
+                        "state": "PROCESSING",
+                    },
                 ]
             },
         )
@@ -482,8 +508,10 @@ def test_upload_rewind_without_progress_terminates(
         if cmd == "query":
             # Missing X-Goog-Upload-Size-Received rewinds to 0
             return httpx.Response(200, headers={"X-Goog-Upload-Status": "active"})
-        return httpx.Response(503, text="err") if reqs % 2 == 0 else httpx.Response(
-            200, headers={"X-Goog-Upload-Status": "active"}
+        return (
+            httpx.Response(503, text="err")
+            if reqs % 2 == 0
+            else httpx.Response(200, headers={"X-Goog-Upload-Status": "active"})
         )
 
     c = GeminiNotebookClient(FakeTokenManager(), chunk_size=CHUNK_GRANULARITY)
@@ -511,10 +539,12 @@ def test_token_manager_does_not_resurrect_deleted_token_and_handles_retryable_re
         def __init__(self) -> None:
             self.token = "t1"
             self.valid = True
+
         def refresh(self, req: object) -> None:
             token_path.unlink(missing_ok=True)
             self.token = "t-refreshed"
             self.valid = True
+
         def to_json(self) -> str:
             return json.dumps({"token": self.token})
 
@@ -536,6 +566,7 @@ def test_token_manager_does_not_resurrect_deleted_token_and_handles_retryable_re
     class _RetryableFail:
         token = None
         valid = False
+
         def refresh(self, req: object) -> None:
             raise RefreshError("503 backend", retryable=True)
 
@@ -558,4 +589,3 @@ def test_rate_limiter_estimate_wait_small_max_no_index_error() -> None:
     assert lim1.estimate_wait_for(3) >= 120.0
     assert lim.estimate_wait_for(2) == 0.0
     assert lim.estimate_wait_for(0) == 0.0
-

@@ -298,7 +298,11 @@ def test_build_mcpb_archive_contents(tmp_path: Path) -> None:
             "src/zotero_nb_mcp/doctor.py",
         }.issubset(names)
         assert not any(
-            ".venv" in n or "__pycache__" in n or "token.json" in n or "client_secret" in n or n.endswith(".env")
+            ".venv" in n
+            or "__pycache__" in n
+            or "token.json" in n
+            or "client_secret" in n
+            or n.endswith(".env")
             for n in names
         )
 
@@ -312,12 +316,18 @@ def test_install_plugin_dry_run_and_backups(tmp_path: Path) -> None:
     # Pre-populate existing Claude Desktop config and Codex marketplace to verify preservation + .bak
     claude_cfg = mod._claude_desktop_config_path(fake_home)
     claude_cfg.parent.mkdir(parents=True, exist_ok=True)
-    original_claude = {"mcpServers": {"other-server": {"command": "echo", "args": ["hi"]}}, "theme": "dark"}
+    original_claude = {
+        "mcpServers": {"other-server": {"command": "echo", "args": ["hi"]}},
+        "theme": "dark",
+    }
     claude_cfg.write_text(json.dumps(original_claude), encoding="utf-8")
 
     codex_mp = fake_home / ".agents" / "plugins" / "marketplace.json"
     codex_mp.parent.mkdir(parents=True, exist_ok=True)
-    original_mp = {"name": "my-mp", "plugins": [{"name": "existing-plugin", "source": "./existing"}]}
+    original_mp = {
+        "name": "my-mp",
+        "plugins": [{"name": "existing-plugin", "source": "./existing"}],
+    }
     codex_mp.write_text(json.dumps(original_mp), encoding="utf-8")
 
     env_file = fake_home / ".config" / "zotero-nb-mcp" / ".env"
@@ -379,11 +389,15 @@ def test_install_plugin_dry_run_and_backups(tmp_path: Path) -> None:
     custom_uv_path.write_text("#!/bin/sh\n", encoding="utf-8")
     custom_uv = str(custom_uv_path)
     custom_cfg = json.loads(claude_cfg.read_text(encoding="utf-8"))
-    custom_cfg["mcpServers"]["zotero-gemini-notebook"]["env"] = {"ZOTERO_NB_TOKEN_PATH": "/my/token.json"}
+    custom_cfg["mcpServers"]["zotero-gemini-notebook"]["env"] = {
+        "ZOTERO_NB_TOKEN_PATH": "/my/token.json"
+    }
     custom_cfg["mcpServers"]["zotero-gemini-notebook"]["command"] = custom_uv
     claude_cfg.write_text(json.dumps(custom_cfg), encoding="utf-8")
     mod.install_targets(REPO_ROOT, fake_home, ["claude-desktop"], gcp_project="p2", dry_run=False)
-    merged = json.loads(claude_cfg.read_text(encoding="utf-8"))["mcpServers"]["zotero-gemini-notebook"]
+    merged = json.loads(claude_cfg.read_text(encoding="utf-8"))["mcpServers"][
+        "zotero-gemini-notebook"
+    ]
     assert merged["command"] == custom_uv
     assert merged["env"]["ZOTERO_NB_TOKEN_PATH"] == "/my/token.json"
     assert merged["env"]["ZOTERO_NB_GCP_PROJECT"] == "p2"
@@ -406,7 +420,9 @@ def test_install_plugin_dry_run_and_backups(tmp_path: Path) -> None:
     bad_cfg["mcpServers"]["zotero-gemini-notebook"]["command"] = "uvx"
     claude_cfg.write_text(json.dumps(bad_cfg), encoding="utf-8")
     mod.install_targets(REPO_ROOT, fake_home, ["claude-desktop"], dry_run=False)
-    fixed_cmd = json.loads(claude_cfg.read_text(encoding="utf-8"))["mcpServers"]["zotero-gemini-notebook"]["command"]
+    fixed_cmd = json.loads(claude_cfg.read_text(encoding="utf-8"))["mcpServers"][
+        "zotero-gemini-notebook"
+    ]["command"]
     assert Path(fixed_cmd).name.lower() in {"uv", "uv.exe"}
 
 
@@ -500,10 +516,17 @@ def test_installer_copies_skills_exports_zips_and_runs_host_clis(
         run_host_clis=True,
         _cli_runner=fake_runner,
     )
-    assert any(c[:4] == ["/bin/codex", "plugin", "add", "zotero-gemini-notebook@local-plugins"] for c in calls)
+    assert any(
+        c[:4] == ["/bin/codex", "plugin", "add", "zotero-gemini-notebook@local-plugins"]
+        for c in calls
+    )
     assert any(c[:4] == ["/bin/codex", "mcp", "add", "zotero-gemini-notebook"] for c in calls)
     assert any(c[:4] == ["/bin/claude", "plugin", "marketplace", "add"] for c in calls)
-    assert any(c[:4] == ["/bin/claude", "plugin", "install", "zotero-gemini-notebook@zotero-notebook-plugins"] for c in calls)
+    assert any(
+        c[:4]
+        == ["/bin/claude", "plugin", "install", "zotero-gemini-notebook@zotero-notebook-plugins"]
+        for c in calls
+    )
 
 
 def test_doctor_discovery_and_no_secret_leak(tmp_path: Path) -> None:
@@ -555,7 +578,8 @@ def test_doctor_discovery_and_no_secret_leak(tmp_path: Path) -> None:
     sub_env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith("ZOTERO_NB_") and k not in {"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT"}
+        if not k.startswith("ZOTERO_NB_")
+        and k not in {"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT"}
     }
     sub_env["HOME"] = str(tmp_path / "empty_home")
     sub_env["USERPROFILE"] = str(tmp_path / "empty_home")
@@ -608,6 +632,7 @@ def test_doctor_skips_broad_root_and_detects_adc(
     # Missing GOOGLE_APPLICATION_CREDENTIALS must NOT fall back to default ADC path
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "does_not_exist.json"))
     from zotero_nb_mcp.doctor import _detect_adc
+
     assert _detect_adc(fake_home, tmp_path / "roaming", allow_env=True) is None
 
 
@@ -657,9 +682,75 @@ def test_settings_env_file_and_ignore_empty(
     pdf = real_root / "test.pdf"
     pdf.write_bytes(b"%PDF-1.4\nhello")
     from zotero_nb_mcp.validation import resolve_local_file
+
     resolved, _, _ = resolve_local_file(
         str(link_root / "test.pdf"),
         s_link.allowed_roots,
         lexical_roots=lex_roots,
     )
     assert resolved == pdf.resolve()
+
+
+def test_version_parity_across_all_manifests() -> None:
+    mod = _load_script("check_versions", "scripts/check_versions.py")
+    ok, message, versions = mod.check_versions(REPO_ROOT)
+    assert ok is True, message
+    assert len(versions) == 8
+    version = next(iter(set(versions.values())))
+
+    ok_tag, tag_msg, _ = mod.check_versions(REPO_ROOT, tag=f"v{version}")
+    assert ok_tag is True, tag_msg
+
+    bad_tag, bad_msg, _ = mod.check_versions(REPO_ROOT, tag="v9.9.9")
+    assert bad_tag is False
+    assert "mismatch" in bad_msg.lower()
+
+
+def test_export_skill_zips_cli_mode(tmp_path: Path) -> None:
+    out_dir = tmp_path / "exported_zips"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "install_plugin.py"),
+            "--export-skill-zips",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+    for skill in ("zotero-notebook-setup", "zotero-notebook-sync"):
+        zp = out_dir / f"{skill}.zip"
+        assert zp.is_file()
+        with zipfile.ZipFile(zp, "r") as zf:
+            assert f"{skill}/SKILL.md" in zf.namelist()
+
+
+def test_github_workflows_valid() -> None:
+    ci = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    # YAML 1.1 parses bare `on:` as boolean True
+    ci_on = ci.get("on") or ci.get(True)
+    assert "push" in ci_on and "pull_request" in ci_on
+    assert ci["permissions"] == {"contents": "read"}
+    assert {"quality", "test", "build-verify"} == set(ci["jobs"].keys())
+    matrix = ci["jobs"]["test"]["strategy"]["matrix"]
+    assert set(matrix["os"]) == {"ubuntu-latest", "windows-latest"}
+    assert set(matrix["python-version"]) == {"3.11", "3.12"}
+
+    rel = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    )
+    rel_on = rel.get("on") or rel.get(True)
+    assert "v*.*.*" in rel_on["push"]["tags"]
+    assert rel["permissions"] == {"contents": "read"}
+    assert {"verify", "build", "publish"} == set(rel["jobs"].keys())
+    assert rel["jobs"]["publish"]["permissions"] == {"contents": "write"}
+    assert "gh release create" in json.dumps(rel["jobs"]["publish"])
+
+    dep = yaml.safe_load((REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+    assert dep["version"] == 2
+    ecosystems = {u["package-ecosystem"] for u in dep["updates"]}
+    assert ecosystems == {"github-actions", "uv"}

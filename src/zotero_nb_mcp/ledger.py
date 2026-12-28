@@ -5,7 +5,7 @@ import io
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -101,12 +101,10 @@ class IngestionLedger:
         notes_markdown: str | None = None,
         supersede_citekey: bool = False,
     ) -> None:
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(UTC).isoformat()
         citekey_raw = metadata.get("citekey")
         citekey_clean = (
-            citekey_raw.strip()
-            if isinstance(citekey_raw, str) and citekey_raw.strip()
-            else None
+            citekey_raw.strip() if isinstance(citekey_raw, str) and citekey_raw.strip() else None
         )
 
         def _non_empty_str(val: Any) -> str | None:

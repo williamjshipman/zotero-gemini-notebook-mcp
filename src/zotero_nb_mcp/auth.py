@@ -20,10 +20,7 @@ from .config import ADC_SCOPES, SCOPES, Settings
 
 logger = logging.getLogger(__name__)
 
-_ADC_LOGIN_HINT = (
-    'gcloud auth application-default login '
-    f'--scopes="{",".join(ADC_SCOPES)}"'
-)
+_ADC_LOGIN_HINT = f'gcloud auth application-default login --scopes="{",".join(ADC_SCOPES)}"'
 _AUTH_CMD_HINT = 'uv run --project "<PLUGIN_ROOT>" zotero-nb-mcp --auth'
 
 
@@ -152,13 +149,17 @@ class TokenManager:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise AuthError(
-                        "Tool deadline exceeded before OAuth token refresh completed."
-                    )
+                    raise AuthError("Tool deadline exceeded before OAuth token refresh completed.")
                 req_timeout = min(30.0, remaining)
             try:
                 base_req = GoogleAuthRequest()
-                def _bounded_req(*args: object, _base: GoogleAuthRequest = base_req, _t: float = req_timeout, **kwargs: object) -> object:
+
+                def _bounded_req(
+                    *args: object,
+                    _base: GoogleAuthRequest = base_req,
+                    _t: float = req_timeout,
+                    **kwargs: object,
+                ) -> object:
                     kwargs.setdefault("timeout", _t)
                     return _base(*args, **kwargs)
 
@@ -239,9 +240,7 @@ class TokenManager:
             assert self._creds is not None
             # If we just reloaded a newer token file, try it before forcing a refresh
             needs_refresh = (
-                (force_refresh and not reloaded)
-                or not self._creds.valid
-                or not self._creds.token
+                (force_refresh and not reloaded) or not self._creds.valid or not self._creds.token
             )
             if needs_refresh:
                 try:
