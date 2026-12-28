@@ -21,9 +21,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
+          prune-cache: true
           python-version: "3.12"
 
       - name: Verify uv.lock is up to date
@@ -55,9 +56,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
+          prune-cache: true
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
@@ -73,9 +75,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
+          prune-cache: true
           python-version: "3.12"
 
       - name: Install dependencies
