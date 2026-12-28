@@ -589,3 +589,297 @@ def test_rate_limiter_estimate_wait_small_max_no_index_error() -> None:
     assert lim1.estimate_wait_for(3) >= 120.0
     assert lim.estimate_wait_for(2) == 0.0
     assert lim.estimate_wait_for(0) == 0.0
+
+
+def test_create_text_source_rejects_over_inline_limit() -> None:
+    client = GeminiNotebookClient(FakeTokenManager())
+    with pytest.raises(ValueError, match="1,000,000"):
+        client.create_text_source("notebooks/nb1", "Big", "x" * 1_000_001)
+
+
+def test_finalize_empty_rewind_resends_missing_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("zotero_nb_mcp.client.time.sleep", lambda _: None)
+    data = bytes((i % 251) for i in range(CHUNK_GRANULARITY * 2))
+    payload = tmp_path / "rewind_fin.pdf"
+    payload.write_bytes(data)
+    upload_url = "https://upload.example.test/rewind-fin"
+    received = bytearray()
+    injected = False
+    cmds: list[tuple[str, int, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal injected
+        cmd = request.headers.get("X-Goog-Upload-Command", "")
+        off = int(request.headers.get("X-Goog-Upload-Offset", "0"))
+        cmds.append((cmd, off, len(request.content)))
+        if cmd == "start":
+            return httpx.Response(
+                200,
+                headers={
+                    "X-Goog-Upload-URL": upload_url,
+                    "X-Goog-Upload-Chunk-Granularity": str(CHUNK_GRANULARITY),
+                },
+            )
+        if cmd == "query":
+            return httpx.Response(
+                200,
+                headers={
+                    "X-Goog-Upload-Status": "active",
+                    "X-Goog-Upload-Size-Received": str(len(received)),
+                },
+            )
+        if cmd == "upload, finalize" and not injected:
+            # First drop leaves all bytes received; empty finalize then gets 503 and server rewinds.
+            received.extend(request.content)
+            raise httpx.ConnectError("drop last chunk", request=request)
+        if cmd == "finalize" and not injected:
+            injected = True
+            del received[CHUNK_GRANULARITY:]
+            return httpx.Response(503, text="reverted tail")
+        received.extend(request.content)
+        if "finalize" in cmd:
+            return httpx.Response(
+                200,
+                headers={"X-Goog-Upload-Status": "final"},
+                json={"name": "notebooks/nb1/sources/ok", "state": "PROCESSING"},
+            )
+        return httpx.Response(200, headers={"X-Goog-Upload-Status": "active"})
+
+    c = GeminiNotebookClient(FakeTokenManager(), chunk_size=CHUNK_GRANULARITY)
+    c._http = httpx.Client(transport=httpx.MockTransport(handler))
+    src = c.upload_file_resumable(
+        "notebooks/nb1", payload, "application/pdf", "rewind_fin.pdf", len(data)
+    )
+    assert src.name == "notebooks/nb1/sources/ok"
+    assert bytes(received) == data
+    assert ("upload, finalize", CHUNK_GRANULARITY, CHUNK_GRANULARITY) in cmds
+
+
+def test_resumable_upload_session_cached_and_resumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    monkeypatch.setattr("zotero_nb_mcp.client.time.sleep", lambda _: None)
+    data = b"z" * (CHUNK_GRANULARITY * 2)
+    payload = tmp_path / "big_resume.pdf"
+    payload.write_bytes(data)
+    upload_url = "https://upload.example.test/resume-me"
+    received = bytearray()
+    starts = 0
+    queries = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal starts, queries
+        cmd = request.headers.get("X-Goog-Upload-Command", "")
+        if cmd == "start":
+            starts += 1
+            return httpx.Response(
+                200,
+                headers={
+                    "X-Goog-Upload-URL": upload_url,
+                    "X-Goog-Upload-Chunk-Granularity": str(CHUNK_GRANULARITY),
+                },
+            )
+        if cmd == "query":
+            queries += 1
+            return httpx.Response(
+                200,
+                headers={
+                    "X-Goog-Upload-Status": "active",
+                    "X-Goog-Upload-Size-Received": str(len(received)),
+                },
+            )
+        received.extend(request.content)
+        if "finalize" in cmd:
+            return httpx.Response(
+                200,
+                headers={"X-Goog-Upload-Status": "final"},
+                json={"name": "notebooks/nb1/sources/resumed", "state": "PROCESSING"},
+            )
+        return httpx.Response(200, headers={"X-Goog-Upload-Status": "active"})
+
+    c = GeminiNotebookClient(FakeTokenManager(), chunk_size=CHUNK_GRANULARITY)
+    # Use a tight fake deadline via monkeypatched monotonic after first chunk
+    real_monotonic = time.monotonic
+    t_base = real_monotonic()
+    chunk_calls = 0
+
+    def fake_monotonic() -> float:
+        return t_base + (50.0 if chunk_calls >= 1 else 0.0)
+
+    def counted_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chunk_calls
+        resp = handler(request)
+        if request.headers.get("X-Goog-Upload-Command") == "upload":
+            chunk_calls += 1
+        return resp
+
+    c._http = httpx.Client(transport=httpx.MockTransport(counted_handler))
+    monkeypatch.setattr("zotero_nb_mcp.client.time.monotonic", fake_monotonic)
+    with pytest.raises(NotebookAPIError, match="budget exceeded"):
+        c.upload_file_resumable(
+            "notebooks/nb1",
+            payload,
+            "application/pdf",
+            "big_resume.pdf",
+            len(data),
+            deadline=t_base + 10.0,
+            resume_key="sha-resume-1",
+        )
+    assert starts == 1
+    assert len(received) == CHUNK_GRANULARITY
+
+    # Second attempt resumes from offset CHUNK_GRANULARITY without starting a new session
+    monkeypatch.setattr("zotero_nb_mcp.client.time.monotonic", real_monotonic)
+    src = c.upload_file_resumable(
+        "notebooks/nb1",
+        payload,
+        "application/pdf",
+        "big_resume.pdf",
+        len(data),
+        resume_key="sha-resume-1",
+    )
+    assert src.name == "notebooks/nb1/sources/resumed"
+    assert starts == 1
+    assert queries == 1
+    assert bytes(received) == data
+
+
+def test_deleting_state_excluded_from_lookup_and_terminal_in_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("zotero_nb_mcp.client.time.sleep", lambda _: None)
+    payload = tmp_path / "d.pdf"
+    payload.write_bytes(b"a" * 512)
+    upload_url = "https://upload.example.test/del"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cmd = request.headers.get("X-Goog-Upload-Command")
+        if cmd == "start":
+            return httpx.Response(200, headers={"X-Goog-Upload-URL": upload_url})
+        if cmd == "upload, finalize":
+            raise httpx.ConnectError("drop", request=request)
+        if cmd == "query":
+            return httpx.Response(200, headers={"X-Goog-Upload-Status": "final"})
+        if request.url.path.endswith("/sources"):
+            return httpx.Response(
+                200,
+                json={
+                    "sources": [
+                        {
+                            "name": "notebooks/nb1/sources/deleting-old",
+                            "displayName": "d.pdf",
+                            "state": "DELETING",
+                        },
+                        {
+                            "name": "notebooks/nb1/sources/new-one",
+                            "displayName": "d.pdf",
+                            "state": "PROCESSING",
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"name": "notebooks/nb1/sources/deleting-old", "state": "DELETING"},
+        )
+
+    c = GeminiNotebookClient(FakeTokenManager())
+    c._http = httpx.Client(transport=httpx.MockTransport(handler))
+    src = c.upload_file_resumable("notebooks/nb1", payload, "application/pdf", "d.pdf", 512)
+    assert src.name == "notebooks/nb1/sources/new-one"
+    waited = c.wait_for_source("notebooks/nb1/sources/deleting-old", timeout_s=30.0)
+    assert waited.state == "DELETING"
+
+
+def test_run_interactive_oauth_headless_fallback_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import webbrowser
+
+    from zotero_nb_mcp.auth import run_interactive_oauth
+
+    secret = tmp_path / "client_secret.json"
+    secret.write_text('{"installed": {}}', encoding="utf-8")
+    token_path = tmp_path / "token.json"
+    settings = Settings(
+        _env_file=None,
+        client_secret_path=secret,
+        token_path=token_path,
+        ledger_db_path=tmp_path / "l.db",
+    )
+
+    calls: list[bool] = []
+
+    class _FakeCreds:
+        def to_json(self) -> str:
+            return json.dumps({"token": "ok"})
+
+    class _FakeFlow:
+        def run_local_server(self, *, open_browser: bool = True, **kwargs):
+            calls.append(open_browser)
+            if open_browser:
+                raise webbrowser.Error("no browser")
+            return _FakeCreds()
+
+    monkeypatch.setattr(
+        "zotero_nb_mcp.auth.InstalledAppFlow.from_client_secrets_file",
+        lambda path, scopes: _FakeFlow(),
+    )
+    out = run_interactive_oauth(settings)
+    assert out == token_path
+    assert calls == [True, False]
+
+    # Malformed client secret raises AuthError
+    def _bad_secret(path, scopes):
+        raise ValueError("bad json")
+
+    monkeypatch.setattr(
+        "zotero_nb_mcp.auth.InstalledAppFlow.from_client_secrets_file",
+        _bad_secret,
+    )
+    with pytest.raises(AuthError, match="Invalid OAuth client secret"):
+        run_interactive_oauth(settings)
+
+
+def test_token_manager_reloads_adc_on_file_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adc_file = tmp_path / "adc.json"
+    adc_file.write_text('{"account": "workspace"}', encoding="utf-8")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_file))
+
+    load_count = 0
+
+    class _FakeAdc:
+        def __init__(self, tok: str) -> None:
+            self.token = tok
+            self.valid = True
+            self.quota_project_id = "proj-adc"
+
+        def refresh(self, req: object) -> None:
+            pass
+
+    def _fake_default(scopes):
+        nonlocal load_count
+        load_count += 1
+        return _FakeAdc(f"adc-tok-{load_count}"), "proj-adc"
+
+    monkeypatch.setattr("zotero_nb_mcp.auth.google_auth_default", _fake_default)
+    settings = Settings(
+        _env_file=None,
+        token_path=tmp_path / "missing_token.json",
+        ledger_db_path=tmp_path / "l.db",
+    )
+    tm = TokenManager(settings)
+    assert tm.get_headers()["Authorization"] == "Bearer adc-tok-1"
+    assert tm.get_headers()["Authorization"] == "Bearer adc-tok-1"
+    assert load_count == 1
+
+    # Simulate `gcloud auth application-default login` rewriting ADC file
+    adc_file.write_text('{"account": "personal"}', encoding="utf-8")
+    assert tm.get_headers()["Authorization"] == "Bearer adc-tok-2"
+    assert load_count == 2

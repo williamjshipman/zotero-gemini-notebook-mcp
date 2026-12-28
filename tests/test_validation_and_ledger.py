@@ -343,3 +343,199 @@ def test_ledger_dedup_supersedes_stale_citekey_and_exports(tmp_path: Path) -> No
     assert nb2_rows[0]["notes_markdown"] == "v1 notes"
     assert nb2_rows[0]["authors"] == '["A. One"]'
     ledger.close()
+
+
+def test_html_and_tsv_rejected_for_upload(tmp_path: Path) -> None:
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    for name, hint in [
+        ("snapshot.html", "upload_url_or_markdown"),
+        ("page.htm", "upload_url_or_markdown"),
+        ("table.tsv", ".csv"),
+    ]:
+        f = storage / name
+        f.write_text("sample content", encoding="utf-8")
+        with pytest.raises(ValidationError, match=hint):
+            resolve_local_file(str(f), (storage.resolve(),))
+
+
+def test_ledger_second_attachment_shared_sha_zotero_key_and_migration(tmp_path: Path) -> None:
+    import sqlite3
+
+    # 1. Second attachment (display_name_override) kept alongside primary record
+    ledger = IngestionLedger(tmp_path / "multi.db")
+    ledger.record(
+        notebook_name="notebooks/nb1",
+        sha256="sha-main",
+        display_name="smith2021 — Main Paper",
+        source_name="notebooks/nb1/sources/main",
+        file_path="/p/main.pdf",
+        mime_type="application/pdf",
+        size_bytes=100,
+        metadata={"citekey": "smith2021", "title": "Main Paper", "doi": "10.1000/main"},
+        notes_markdown="Main notes",
+        supersede_citekey=True,
+    )
+    assert (
+        ledger.find_duplicate(
+            "notebooks/nb1",
+            "sha-supp",
+            "smith2021",
+            mime_type="application/pdf",
+            display_name_override="smith2021 supplement",
+        )
+        is None
+    )
+    ledger.record(
+        notebook_name="notebooks/nb1",
+        sha256="sha-supp",
+        display_name="smith2021 supplement",
+        source_name="notebooks/nb1/sources/supp",
+        file_path="/p/supp.pdf",
+        mime_type="application/pdf",
+        size_bytes=50,
+        metadata={
+            "citekey": "smith2021",
+            "title": "Main Paper Supplement",
+            "display_name_override": "smith2021 supplement",
+        },
+        notes_markdown="Supp notes",
+        supersede_citekey=True,
+    )
+    rows = ledger.get_all("notebooks/nb1")
+    assert {r["source_name"] for r in rows} == {
+        "notebooks/nb1/sources/main",
+        "notebooks/nb1/sources/supp",
+    }
+
+    # 2. Two items sharing one PDF bytes stay separate without DOI bleed
+    ledger.record(
+        notebook_name="notebooks/nb2",
+        sha256="sha-proceedings",
+        display_name="chapA — Chapter A",
+        source_name="notebooks/nb2/sources/proc",
+        file_path="/p/proc.pdf",
+        mime_type="application/pdf",
+        size_bytes=200,
+        metadata={"citekey": "chapA", "title": "Chapter A", "doi": "10.1000/a"},
+        notes_markdown="Notes A",
+    )
+    dup_b = ledger.find_duplicate("notebooks/nb2", "sha-proceedings", "chapB")
+    assert dup_b is not None and dup_b["same_item"] is False
+    ledger.record(
+        notebook_name="notebooks/nb2",
+        sha256="sha-proceedings",
+        display_name="chapB — Chapter B",
+        source_name="notebooks/nb2/sources/proc",
+        file_path="/p/proc.pdf",
+        mime_type="application/pdf",
+        size_bytes=200,
+        metadata={"citekey": "chapB", "title": "Chapter B"},
+        notes_markdown="Notes B",
+    )
+    nb2_by_ck = {r["citekey"]: r for r in ledger.get_all("notebooks/nb2")}
+    assert set(nb2_by_ck) == {"chapA", "chapB"}
+    assert nb2_by_ck["chapA"]["doi"] == "10.1000/a"
+    assert nb2_by_ck["chapB"]["doi"] is None
+    assert nb2_by_ck["chapA"]["notes_markdown"] == "Notes A"
+    assert nb2_by_ck["chapB"]["notes_markdown"] == "Notes B"
+
+    # 3. zotero_key-only dedup and supersede
+    ledger.record(
+        notebook_name="notebooks/nb3",
+        sha256="sha-old-zk",
+        display_name="AB12CD34 — Old Title",
+        source_name="notebooks/nb3/sources/old",
+        file_path="/p/old.pdf",
+        mime_type="application/pdf",
+        size_bytes=10,
+        metadata={"zotero_key": "AB12CD34", "title": "Old Title", "doi": "10.1000/zk"},
+    )
+    zk_dup = ledger.find_duplicate(
+        "notebooks/nb3",
+        "sha-new-zk",
+        None,
+        zotero_key="ab12cd34",
+        mime_type="application/pdf",
+    )
+    assert zk_dup is not None and zk_dup["reason"] == "zotero_key"
+    ledger.record(
+        notebook_name="notebooks/nb3",
+        sha256="sha-new-zk",
+        display_name="AB12CD34 — New Title",
+        source_name="notebooks/nb3/sources/new",
+        file_path="/p/new.pdf",
+        mime_type="application/pdf",
+        size_bytes=12,
+        metadata={"zotero_key": "AB12CD34", "title": "New Title"},
+        supersede_citekey=True,
+    )
+    nb3_rows = ledger.get_all("notebooks/nb3")
+    assert len(nb3_rows) == 1
+    assert nb3_rows[0]["source_name"] == "notebooks/nb3/sources/new"
+    assert nb3_rows[0]["doi"] == "10.1000/zk"
+    ledger.close()
+
+    # 4. Migration from legacy schema lacking item_key / display_name_override
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute(
+        """
+        CREATE TABLE ingested_items (
+            notebook_name TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            citekey TEXT,
+            zotero_key TEXT,
+            display_name TEXT NOT NULL,
+            source_name TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            title TEXT,
+            authors TEXT,
+            year TEXT,
+            venue TEXT,
+            doi TEXT,
+            url TEXT,
+            collections TEXT,
+            tags TEXT,
+            notes_markdown TEXT,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (notebook_name, sha256)
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO ingested_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "notebooks/nb1",
+            "old-sha",
+            "legacy2020",
+            "ZX98CV76",
+            "legacy2020 — Old",
+            "notebooks/nb1/sources/s1",
+            "/p/legacy.pdf",
+            "application/pdf",
+            42,
+            "Old",
+            "[]",
+            "2020",
+            None,
+            "10.1000/legacy",
+            None,
+            "[]",
+            "[]",
+            "Legacy note",
+            "2026-01-01T00:00:00+00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    migrated = IngestionLedger(legacy_db)
+    mig_rows = migrated.get_all("notebooks/nb1")
+    assert len(mig_rows) == 1
+    assert mig_rows[0]["item_key"] == "ck:legacy2020"
+    assert mig_rows[0]["display_name_override"] is None
+    assert mig_rows[0]["doi"] == "10.1000/legacy"
+    migrated.close()
