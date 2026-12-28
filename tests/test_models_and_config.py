@@ -256,6 +256,9 @@ def test_settings_env_aliases_and_defaults(monkeypatch: pytest.MonkeyPatch, tmp_
     assert s3.allowed_roots == (root1.resolve(),)
 
     # Unknown ~user raises ValidationError cleanly (not raw RuntimeError)
+    # On Windows, expanduser() guesses a sibling of the profile folder for any ~user when
+    # USERNAME matches that folder's name, and raises only when they differ.
+    monkeypatch.setenv("USERNAME", "not-the-profile-folder")
     with pytest.raises(PydanticValidationError):
         Settings(_env_file=None, allowed_roots=["~nonexistent_user_xyz_99999/Zotero"])
 
