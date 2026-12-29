@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -17,6 +18,7 @@ import pytest
 import yaml
 from fastmcp import Client
 
+import zotero_nb_mcp
 from zotero_nb_mcp import server
 from zotero_nb_mcp.config import Settings
 from zotero_nb_mcp.doctor import discover_zotero_roots, run_doctor
@@ -695,7 +697,7 @@ def test_version_parity_across_all_manifests() -> None:
     mod = _load_script("check_versions", "scripts/check_versions.py")
     ok, message, versions = mod.check_versions(REPO_ROOT)
     assert ok is True, message
-    assert len(versions) == 8
+    assert len(versions) == 7
     version = next(iter(set(versions.values())))
 
     ok_tag, tag_msg, _ = mod.check_versions(REPO_ROOT, tag=f"v{version}")
@@ -704,6 +706,166 @@ def test_version_parity_across_all_manifests() -> None:
     bad_tag, bad_msg, _ = mod.check_versions(REPO_ROOT, tag="v9.9.9")
     assert bad_tag is False
     assert "mismatch" in bad_msg.lower()
+
+
+def _load_set_version():
+    # As a script, set_version finds check_versions beside it; loaded by path, it needs it first.
+    check = _load_script("check_versions", "scripts/check_versions.py")
+    return check, _load_script("set_version", "scripts/set_version.py")
+
+
+def _copy_version_files(dest: Path) -> Path:
+    mod = _load_script("check_versions", "scripts/check_versions.py")
+    for rel in ("pyproject.toml", *mod.JSON_MANIFESTS):
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((REPO_ROOT / rel).read_bytes())
+    return dest
+
+
+@pytest.mark.parametrize(
+    ("version", "python_version"), [("9.8.7", "9.8.7"), ("9.8.7-rc1", "9.8.7rc1")]
+)
+def test_set_version_updates_every_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, python_version: str
+) -> None:
+    root = _copy_version_files(tmp_path)
+    check, mod = _load_set_version()
+    before = {rel: (root / rel).read_bytes() for rel in check.JSON_MANIFESTS}
+    old = json.loads(before["plugin.json"])["version"]
+
+    def fake_uv(repo_root: Path, new: str) -> None:
+        # uv stores the PEP 440 spelling (0.3.0rc1), unlike the manifests and tag (0.3.0-rc1).
+        path = repo_root / "pyproject.toml"
+        text = path.read_text(encoding="utf-8")
+        path.write_text(
+            re.sub(r'(?m)^version = ".*"$', f'version = "{python_version}"', text, count=1),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(mod, "_run_uv_version", fake_uv)
+    mod.set_version(root, version)
+
+    ok, message, _ = check.check_versions(root, tag=f"v{version}")
+    assert ok is True, message
+    if python_version != version:
+        # release.yml marks a pre-release by the hyphen in its tag, so v9.8.7rc1 must not pass.
+        ok, message, _ = check.check_versions(root, tag=f"v{python_version}")
+        assert ok is False
+        assert "mismatch against tag" in message
+    for rel, original in before.items():
+        expected = original.replace(
+            f'"version": "{old}"'.encode(), f'"version": "{version}"'.encode()
+        )
+        assert (root / rel).read_bytes() == expected, f"{rel}: only the version may change"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "nonsense",
+        "1.2",
+        "v1.2.3",
+        "1.2.3rc1",
+        "1.2.3-rc",
+        "1.2.3+x",
+        # uv drops leading zeros, so the manifests would end up different from pyproject.toml.
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1.2.3-rc01",
+        "1.2.\u0663",
+    ],
+)
+def test_set_version_rejects_invalid_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    root = _copy_version_files(tmp_path)
+    _, mod = _load_set_version()
+    monkeypatch.setattr(mod, "_run_uv_version", lambda *_: pytest.fail("uv must not run"))
+    with pytest.raises(ValueError, match="Invalid version"):
+        mod.set_version(root, bad)
+
+
+def test_set_version_leaves_manifests_alone_when_uv_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _copy_version_files(tmp_path)
+    check, mod = _load_set_version()
+    before = {rel: (root / rel).read_bytes() for rel in check.JSON_MANIFESTS}
+
+    def failing_uv(repo_root: Path, new: str) -> None:
+        raise subprocess.CalledProcessError(2, ["uv", "version"])
+
+    monkeypatch.setattr(mod, "_run_uv_version", failing_uv)
+    with pytest.raises(subprocess.CalledProcessError):
+        mod.set_version(root, "9.8.7")
+    assert {rel: (root / rel).read_bytes() for rel in before} == before
+
+
+@pytest.mark.parametrize("content", ["[]", "null", '[{\n  "version": "0.2.0"\n}]'])
+def test_set_version_rejects_manifest_that_is_not_an_object(tmp_path: Path, content: str) -> None:
+    _, mod = _load_set_version()
+    path = tmp_path / "plugin.json"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="top-level 'version'"):
+        mod._with_version(path, "9.8.7")
+
+
+def _run_set_version(root: Path, version: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "set_version.py"),
+            version,
+            "--repo-root",
+            str(root),
+        ],
+        env={**os.environ, "UV_OFFLINE": "1"},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("version", "python_version"), [("9.8.7", "9.8.7"), ("9.8.7-rc1", "9.8.7rc1")]
+)
+def test_set_version_cli_runs_uv(tmp_path: Path, version: str, python_version: str) -> None:
+    root = _copy_version_files(tmp_path)
+    # A project without dependencies lets the real uv write a lockfile without the network.
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+
+    proc = _run_set_version(root, version)
+
+    assert proc.returncode == 0, proc.stderr
+    assert f"Version parity OK: {version} (matches tag v{version})" in proc.stdout
+    for name in ("pyproject.toml", "uv.lock"):
+        assert f'version = "{python_version}"' in (root / name).read_text(encoding="utf-8")
+
+
+def test_set_version_cli_reports_invalid_version(tmp_path: Path) -> None:
+    root = _copy_version_files(tmp_path)
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    proc = _run_set_version(root, "1.2.3-rc01")
+
+    assert proc.returncode == 1
+    assert proc.stderr.startswith("ERROR: Invalid version '1.2.3-rc01'")
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+
+
+def test_package_version_comes_from_installed_metadata() -> None:
+    assert zotero_nb_mcp.__version__ == importlib.metadata.version("zotero-gemini-notebook-mcp")
+    source = (REPO_ROOT / "src" / "zotero_nb_mcp" / "__init__.py").read_text(encoding="utf-8")
+    assert not re.search(r"\d+\.\d+\.\d+", source)
+    assert not hasattr(zotero_nb_mcp, "version")
+    assert not hasattr(zotero_nb_mcp, "PackageNotFoundError")
 
 
 def test_export_skill_zips_cli_mode(tmp_path: Path) -> None:
