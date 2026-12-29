@@ -17,6 +17,7 @@ from zotero_nb_mcp.zotero import (
     ZoteroError,
     ZoteroItemError,
     ZoteroLibrary,
+    note_to_markdown,
     path_from_file_url,
 )
 
@@ -244,6 +245,59 @@ def test_highlights_become_sorted_notes(fake: FakeZotero, storage: Path) -> None
 
 
 @pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("Comment: 5 pages, p <6\nsecond line", "Comment: 5 pages, p <6\nsecond line"),
+        ("a &lt; b &amp;&nbsp;c", "a < b & c"),
+        (
+            '<div data-schema-version="9"><h1>Main</h1>\n<p>One\n two<br>three</p><p> </p></div>',
+            "#### Main\n\nOne two\nthree",
+        ),
+        (
+            "<p>A <strong>bold</strong> and <em>soft </em>word, <b></b>end</p>",
+            "A **bold** and *soft* word, end",
+        ),
+        (
+            "<ul><li>one</li><li><p>two</p><ol><li>deep</li><li>er</li></ol></li></ul><p>after</p>",
+            "- one\n- two\n  1. deep\n  2. er\n\nafter",
+        ),
+        (
+            '<p><a href="https://x.org/a">site</a> <a href="zotero://open/1">p. 3</a></p>',
+            "[site](https://x.org/a) p. 3",
+        ),
+        ("<blockquote><p>q1</p><p>q2</p></blockquote>", "> q1\n>\n> q2"),
+        ("<pre>x = 1\n  y = 2</pre>", "```\nx = 1\n  y = 2\n```"),
+        ("<table><tr><th>a</th><td>b</td></tr><tr><td>c</td></tr></table>", "a | b\nc"),
+        ("<p>unclosed <b>bold<p>next", "unclosed **bold**\n\nnext"),
+        ("<style>p{}</style><script>x()</script><p></p>", ""),
+    ],
+)
+def test_note_to_markdown(html: str, expected: str) -> None:
+    assert note_to_markdown(html) == expected
+
+
+def test_notes_are_added_after_highlights(fake: FakeZotero, storage: Path) -> None:
+    _paper(fake, "ITEM0001", "smith2021", "Sampling")
+    pdf = fake.add_file("FILE0001", make_text_pdf(storage / "a.pdf"), "ITEM0001")
+    fake.annotate("ANNO0001", pdf, "highlight", "00000|000001|00001", Text="Hi", PageLabel="1")
+    for key, added, html, extra in (
+        ("NOTE0002", "2024-02-01T00:00:00Z", "<p>Second</p>", {}),
+        ("NOTE0001", "2024-01-01T00:00:00Z", "<h1>First</h1>", {}),
+        ("NOTE0003", "2023-01-01T00:00:00Z", "<p>Trashed</p>", {"deleted": True}),
+        ("NOTE0004", "2023-01-01T00:00:00Z", "<p> </p>", {}),
+    ):
+        fake.add(key, "note", parentItem="ITEM0001", note=html, dateAdded=added, **extra)
+
+    highlights = '### Highlights and comments\n\n- p. 1: "Hi"'
+    notes = "### Note\n\n#### First\n\n### Note\n\nSecond"
+    with ZoteroLibrary() as library:
+        assert library.resolve("ITEM0001").notes_markdown == f"{highlights}\n\n{notes}"
+        assert library.resolve("FILE0001").notes_markdown == f"{highlights}\n\n{notes}"
+        assert library.resolve("ITEM0001", include_highlights=False).notes_markdown == notes
+        assert library.resolve("ITEM0001", include_notes=False).notes_markdown == highlights
+
+
+@pytest.mark.parametrize(
     ("key", "message"),
     [
         ("NOSUCH00", "group libraries"),
@@ -344,6 +398,25 @@ async def test_items_upload_in_order_with_partial_failures(
     again = await _contribute("ITEM0001")
     assert again["items"][0]["status"] == "skipped_duplicate"
     assert (len(backend.uploads), len(backend.text_creates)) == before
+
+
+@pytest.mark.asyncio
+async def test_notes_reach_the_notebook_without_uploading_the_pdf_again(
+    fake: FakeZotero, storage: Path, backend: _MockNotebookBackend
+) -> None:
+    _paper(fake, "ITEM0001", "smith2021", "Sampling")
+    fake.add_file("FILE0001", make_text_pdf(storage / "a.pdf"), "ITEM0001")
+    fake.add("NOTE0001", "note", parentItem="ITEM0001", note="<p>My view</p>")
+
+    await _contribute("ITEM0001", include_notes=False)
+    assert backend.text_creates == []
+    pdfs = [u for u in backend.uploads if u["mimeType"] == "application/pdf"]
+
+    result = await _contribute("ITEM0001")
+    assert result["items"][0]["status"] == "skipped_duplicate"
+    assert result["items"][0]["notes_captured"] is True
+    assert "My view" in backend.text_creates[0]["content"]
+    assert [u for u in backend.uploads if u["mimeType"] == "application/pdf"] == pdfs
 
 
 @pytest.mark.asyncio

@@ -85,7 +85,7 @@ logger = logging.getLogger("zotero_nb_mcp")
 
 _FALLBACK_INSTRUCTIONS = """# Zotero Notebook Bridge Guardrails
 
-- For papers in the user's Zotero library, call `contribute_zotero_items` with their 8-character item keys. The server reads the PDF path, metadata, and highlights from the running Zotero, so do not copy them yourself.
+- For papers in the user's Zotero library, call `contribute_zotero_items` with their 8-character item keys. The server reads the PDF path, metadata, highlights, and notes from the running Zotero, so do not copy them yourself.
 - Pass only items the user chose. Never upload a whole collection by listing all its items unless the user explicitly asks for that.
 - For other files, or when Zotero is not running, pass absolute local file paths to `contribute_zotero_batch` or `contribute_zotero_document`. Never read PDFs or large binary files into model context.
 - Call `list_notebook_sources` before uploading to avoid redundant transfers and inspect existing citekeys.
@@ -98,7 +98,7 @@ _FALLBACK_SYNC_SKILL = """# Zotero Notebook Sync
 
 1. Call `list_notebooks` (create via `create_notebook` only when needed).
 2. Call `list_notebook_sources(notebook_name="notebooks/...", force_refresh=True)` to diff existing sources.
-3. For papers in Zotero, pass their item keys to `contribute_zotero_items`; it reads files, metadata, and highlights from the running Zotero. Find keys with a Zotero search tool such as zotero-mcp, or ask the user.
+3. For papers in Zotero, pass their item keys to `contribute_zotero_items`; it reads files, metadata, highlights, and notes from the running Zotero. Find keys with a Zotero search tool such as zotero-mcp, or ask the user.
 4. For other files, use `contribute_zotero_batch` (2+) or `contribute_zotero_document` (1); for URLs/notes, use `upload_url_or_markdown`. With file paths, populate rich `ZoteroMetadata` (`citekey`, `zotero_key`, `title`, `authors`, `year`, `venue`, `doi`, `url`, `collections`, `tags`).
 5. Never pass `allow_scanned=true` or `allow_scanned_keys` without explicit user confirmation.
 6. Use `get_source_status` to poll processing state and `publish_ledger_manifest` to publish consolidated CSV/notes snapshots.
@@ -1146,6 +1146,7 @@ def contribute_zotero_items(
     notebook_name: NotebookName,
     item_keys: Annotated[list[ZoteroKey], Field(min_length=1)],
     include_highlights: bool = True,
+    include_notes: bool = True,
     allow_scanned_keys: list[ZoteroKey] | None = None,
     batch_label: str | None = None,
     publish_csv_manifest: bool = True,
@@ -1154,8 +1155,8 @@ def contribute_zotero_items(
 ) -> ZoteroItemsResult:
     """Upload chosen papers by Zotero item key; the running Zotero supplies everything else.
 
-    Looks up each item's PDF, metadata, and highlights in the user's personal library, then
-    uploads like contribute_zotero_batch. Pass keys of individual items, not collections. If an
+    Looks up each item's PDF, metadata, highlights, and attached notes in the user's personal
+    library, then uploads like contribute_zotero_batch. Pass keys of individual items, not collections. If an
     item has several PDFs, the error lists their attachment keys; pass the one the user wants.
     Add a key to allow_scanned_keys only after the user approved uploading that scanned PDF.
     """
@@ -1176,7 +1177,11 @@ def contribute_zotero_items(
         with ZoteroLibrary() as library:
             for key in keys:
                 try:
-                    item = library.resolve(key, include_highlights=include_highlights)
+                    item = library.resolve(
+                        key,
+                        include_highlights=include_highlights,
+                        include_notes=include_notes,
+                    )
                 except ZoteroItemError as exc:
                     outcomes[key] = ZoteroItemOutcome(item_key=key, status="failed", error=str(exc))
                     continue

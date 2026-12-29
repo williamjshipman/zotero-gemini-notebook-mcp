@@ -1,6 +1,6 @@
 # Zotero Notebook Bridge Guardrails
 
-- For papers in the user's Zotero library, call `contribute_zotero_items` with their 8-character item keys. The server reads the PDF path, metadata, and highlights from the running Zotero, so do not copy them yourself.
+- For papers in the user's Zotero library, call `contribute_zotero_items` with their 8-character item keys. The server reads the PDF path, metadata, highlights, and notes from the running Zotero, so do not copy them yourself.
 - Pass only items the user chose. Never upload a whole collection by listing all its items unless the user explicitly asks for that.
 - For other files, or when Zotero is not running, pass absolute local file paths to `contribute_zotero_batch` or `contribute_zotero_document`. Never read PDFs or large binary files into model context.
 - Call `list_notebook_sources` before uploading to avoid redundant transfers and inspect existing citekeys.

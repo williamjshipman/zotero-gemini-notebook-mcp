@@ -11,7 +11,7 @@ description: >-
 # Zotero Notebook Sync
 
 Pass Zotero item keys to the `zotero-gemini-notebook` MCP server, which looks up
-the files, metadata, and highlights in the running Zotero. Never read binary PDFs
+the files, metadata, highlights, and notes in the running Zotero. Never read binary PDFs
 into context to upload them.
 
 ## Workflow
@@ -29,7 +29,7 @@ into context to upload them.
    - Upload only the items the user chose. Collection keys are rejected on purpose, so do not work around that by listing a whole collection unless the user explicitly asks.
 
 4. **Choose the right ingestion tool**
-   - **Papers in the user's personal Zotero library:** call `contribute_zotero_items` with their keys. If an item has several PDFs, the error lists their attachment keys; ask the user which one to upload, then pass that key. Set `include_highlights=false` if the user does not want their highlights and comments uploaded.
+   - **Papers in the user's personal Zotero library:** call `contribute_zotero_items` with their keys. If an item has several PDFs, the error lists their attachment keys; ask the user which one to upload, then pass that key. The user's highlights, comments, and attached notes are uploaded too; set `include_highlights=false` or `include_notes=false` if they do not want that.
    - **Zotero not running, group libraries, or files outside Zotero:** use the file path tools below.
    - **2 or more local files:** prefer `contribute_zotero_batch`. It runs SHA-256 + remote deduplication (skipping `FAILED` sources), OCR checks on new PDFs, rate-limited resumable uploads, and consolidates this batch's notes into **one** Markdown source plus **one** full-ledger CSV manifest snapshot per batch (preserving notebook source slots). Pass `publish_csv_manifest=false` across multiple sub-batches and call `publish_ledger_manifest` once at the end to avoid cumulative CSV snapshots piling up.
    - **1 local file:** call `contribute_zotero_document` (optionally with `wait_for_active=true` if the user wants immediate confirmation, or `upload_notes_separately=true` only when requested).

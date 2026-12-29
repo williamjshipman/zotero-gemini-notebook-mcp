@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+from html import unescape
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import unquote
 
@@ -136,8 +138,148 @@ def _format_annotations(annotations: list[dict[str, Any]]) -> str | None:
     return "### Highlights and comments\n\n" + "\n".join(lines) if lines else None
 
 
+class _NoteParser(HTMLParser):
+    """Convert the HTML that Zotero's note editor writes. Unknown tags keep only their text."""
+
+    _INLINE = {"strong": "**", "b": "**", "em": "*", "i": "*", "code": "`"}
+    _HEADINGS = {f"h{n}": "#" * min(n + 3, 6) + " " for n in range(1, 7)}  # below "### Note"
+    _BLOCKS = {"p", "div", "table", "hr"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._blocks: list[tuple[str, int, str]] = []  # (text, quote depth, "list" or "")
+        self._text: list[str] = []
+        self._prefix = ""
+        self._marks: list[tuple[str, int]] = []  # open inline tag and where its text starts
+        self._links: list[tuple[str, int]] = []
+        self._lists: list[int | None] = []  # next number of an ordered list, None for bullets
+        self._quotes = 0
+        self._skip = 0
+        self._pre = False
+
+    def _end_block(self) -> None:
+        while self._marks:
+            self._close_mark(self._marks[-1][0])
+        self._links.clear()
+        text = "".join(self._text)
+        self._text.clear()
+        if self._pre:
+            text = text.strip("\n")
+            text = f"```\n{text}\n```" if text.strip() else ""
+        else:
+            lines = (" ".join(line.split()) for line in text.split("\n"))
+            text = "\n".join(line for line in lines if line)
+        if text:
+            kind = "list" if self._lists else ""
+            self._blocks.append((self._prefix + text, self._quotes, kind))
+            # Further paragraphs of a list item line up under its first one.
+            self._prefix = " " * len(self._prefix) if self._lists else ""
+
+    def _close_mark(self, tag: str) -> None:
+        if not any(open_tag == tag for open_tag, _ in self._marks):
+            return
+        while self._marks:
+            open_tag, start = self._marks.pop()
+            text = "".join(self._text[start:])
+            del self._text[start:]
+            mark = self._INLINE[open_tag]
+            if core := text.strip():
+                lead = text[: len(text) - len(text.lstrip())]
+                tail = text[len(text.rstrip()) :]
+                self._text.append(f"{lead}{mark}{core}{mark}{tail}")
+            else:
+                self._text.append(text)
+            if open_tag == tag:
+                return
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in ("script", "style"):
+            self._skip += 1
+        elif tag == "br":
+            self._text.append("\n")
+        elif tag in self._INLINE and not self._pre:
+            self._marks.append((tag, len(self._text)))
+        elif tag == "a":
+            self._links.append((dict(attrs).get("href") or "", len(self._text)))
+        elif tag in ("td", "th"):
+            if "".join(self._text).rpartition("\n")[2].strip():
+                self._text.append(" | ")
+        elif tag == "tr":
+            self._text.append("\n")
+        elif tag in self._HEADINGS:
+            self._end_block()
+            self._prefix = self._HEADINGS[tag]
+        elif tag in ("ul", "ol"):
+            self._end_block()
+            self._lists.append(1 if tag == "ol" else None)
+        elif tag == "li":
+            self._end_block()
+            number = self._lists[-1] if self._lists else None
+            self._prefix = "  " * (len(self._lists) - 1) + (f"{number}. " if number else "- ")
+            if number:
+                self._lists[-1] = number + 1
+        elif tag in ("blockquote", "pre"):
+            self._end_block()
+            self._quotes += tag == "blockquote"
+            self._pre = tag == "pre"
+        elif tag in self._BLOCKS:
+            self._end_block()
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style"):
+            self._skip = max(0, self._skip - 1)
+        elif tag in self._INLINE:
+            self._close_mark(tag)
+        elif tag == "a" and self._links:
+            href, start = self._links.pop()
+            text = "".join(self._text[start:])
+            if href.startswith(("http://", "https://")) and text.strip() not in ("", href):
+                del self._text[start:]
+                self._text.append(f"[{text.strip()}]({href})")
+        elif tag in ("ul", "ol", "blockquote", "pre", "li") or tag in self._HEADINGS:
+            self._end_block()
+            self._prefix = ""
+            if tag in ("ul", "ol") and self._lists:
+                self._lists.pop()
+            elif tag == "blockquote":
+                self._quotes = max(0, self._quotes - 1)
+            elif tag == "pre":
+                self._pre = False
+        elif tag in self._BLOCKS:
+            self._end_block()
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            self._text.append(data if self._pre else re.sub(r"\s+", " ", data))
+
+    def markdown(self) -> str:
+        self.close()
+        self._end_block()
+        out = ""
+        previous: tuple[int, str] | None = None
+        for text, quotes, kind in self._blocks:
+            quote = "> " * quotes
+            if previous is not None:
+                same_list = kind == "list" and previous == (quotes, kind)
+                shared = "> " * min(quotes, previous[0])
+                out += "\n" if same_list else f"\n{shared.rstrip()}\n"
+            out += "\n".join(quote + line for line in text.split("\n"))
+            previous = (quotes, kind)
+        return out
+
+
+def note_to_markdown(html: str) -> str:
+    """Convert a Zotero note to Markdown."""
+    if not re.search(r"</?[a-z][^>]*>", html, re.IGNORECASE):
+        # Imported notes are often plain text, where the line breaks matter.
+        return "\n".join(" ".join(line.split()) for line in unescape(html).splitlines()).strip()
+    parser = _NoteParser()
+    parser.feed(html)
+    return parser.markdown()
+
+
 class ZoteroLibrary:
-    """Look up files, metadata, and highlights in the user's personal Zotero library."""
+    """Look up files, metadata, highlights, and notes in the user's personal Zotero library."""
 
     def __init__(self, timeout: float = 15.0) -> None:
         self._http = _new_client(timeout)
@@ -276,7 +418,33 @@ class ZoteroLibrary:
             )
         return path
 
-    def resolve(self, key: str, *, include_highlights: bool = True) -> ZoteroBatchItem:
+    def _highlights(self, attachment_key: str) -> str | None:
+        # Zotero leaves annotations out of a file's children unless asked for them by type.
+        children = self._json(f"/items/{attachment_key}/children", itemType="annotation") or []
+        return _format_annotations(
+            [
+                child["data"]
+                for child in children
+                if child["data"].get("parentItem") == attachment_key
+                and not child["data"].get("deleted")
+            ]
+        )
+
+    def _notes(self, item_key: str) -> list[str]:
+        """Return the notes attached to an item, oldest first, one Markdown section each."""
+        children = self._json(f"/items/{item_key}/children", itemType="note") or []
+        notes = [
+            child["data"]
+            for child in children
+            if child["data"].get("itemType") == "note" and not child["data"].get("deleted")
+        ]
+        notes.sort(key=lambda note: (str(note.get("dateAdded") or ""), note["key"]))
+        texts = (note_to_markdown(str(note.get("note") or "")) for note in notes)
+        return [f"### Note\n\n{text}" for text in texts if text]
+
+    def resolve(
+        self, key: str, *, include_highlights: bool = True, include_notes: bool = True
+    ) -> ZoteroBatchItem:
         """Build an upload from the key of an item, or of one of its attachments."""
         item = self._item(key)
         kind = item["data"]["itemType"]
@@ -307,19 +475,16 @@ class ZoteroLibrary:
                 )
                 metadata.display_name_override = name[: MAX_DISPLAY_NAME - len(suffix)] + suffix
 
-        notes: str | None = None
+        sections: list[str | None] = []
         if include_highlights:
-            # Zotero leaves annotations out of a file's children unless asked for them by type.
-            children = self._json(f"/items/{attachment['key']}/children", itemType="annotation")
-            notes = _format_annotations(
-                [
-                    child["data"]
-                    for child in children or []
-                    if child["data"].get("parentItem") == attachment["key"]
-                    and not child["data"].get("deleted")
-                ]
-            )
-        return ZoteroBatchItem(file_path=path, metadata=metadata, notes_markdown=notes)
+            sections.append(self._highlights(attachment["key"]))
+        if include_notes:
+            sections.extend(self._notes(item["key"]))
+        return ZoteroBatchItem(
+            file_path=path,
+            metadata=metadata,
+            notes_markdown="\n\n".join(filter(None, sections)) or None,
+        )
 
 
 def check_zotero_api() -> tuple[bool, str]:

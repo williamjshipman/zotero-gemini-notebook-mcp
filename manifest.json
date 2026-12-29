@@ -64,7 +64,7 @@
     },
     {
       "name": "contribute_zotero_items",
-      "description": "Upload chosen papers by Zotero item key, with files, metadata, and highlights read from the running Zotero."
+      "description": "Upload chosen papers by Zotero item key, with files, metadata, highlights, and notes read from the running Zotero."
     },
     {
       "name": "contribute_zotero_document",
