@@ -12,7 +12,9 @@ from pathlib import Path
 
 from check_versions import JSON_MANIFESTS, check_versions
 
-VERSION_RE = re.compile(r"\d+\.\d+\.\d+(-(a|b|rc)\d+)?")
+# No leading zeros: uv drops them, so the manifests would no longer match pyproject.toml.
+_NUMBER = r"(?:0|[1-9][0-9]*)"
+VERSION_RE = re.compile(rf"{_NUMBER}\.{_NUMBER}\.{_NUMBER}(?:-(?:a|b|rc){_NUMBER})?")
 MANIFEST_VERSION_RE = re.compile(rb'^(  "version"\s*:\s*")[^"]*(")', re.MULTILINE)
 
 
@@ -29,8 +31,13 @@ def _run_uv_version(repo_root: Path, version: str) -> None:
 def _with_version(path: Path, version: str) -> bytes:
     """Return the manifest's content with only its top-level version changed."""
     original = path.read_bytes()
+    data = json.loads(original)
     updated, count = MANIFEST_VERSION_RE.subn(rb"\g<1>" + version.encode() + rb"\g<2>", original)
-    if count != 1 or json.loads(updated) != {**json.loads(original), "version": version}:
+    if (
+        not isinstance(data, dict)
+        or count != 1
+        or json.loads(updated) != {**data, "version": version}
+    ):
         raise ValueError(f"Could not find a single top-level 'version' line in {path}")
     return updated
 
@@ -38,7 +45,9 @@ def _with_version(path: Path, version: str) -> bytes:
 def set_version(repo_root: Path, version: str) -> None:
     repo_root = repo_root.resolve()
     if not VERSION_RE.fullmatch(version):
-        raise ValueError(f"Invalid version {version!r}: use X.Y.Z or X.Y.Z-rcN (also -aN, -bN).")
+        raise ValueError(
+            f"Invalid version {version!r}: use X.Y.Z or X.Y.Z-rcN (also -aN, -bN), without leading zeros."
+        )
 
     # Prepare every manifest and let uv succeed before writing any of them.
     updates = {repo_root / rel: _with_version(repo_root / rel, version) for rel in JSON_MANIFESTS}
