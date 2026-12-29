@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zotero-gemini-notebook-mcp"
-version = "0.2.0"
-description = "Path-based FastMCP 4 wrapper for the official Gemini Notebook REST API v1"
+version = "0.3.0"
+description = "FastMCP 4 wrapper for the official Gemini Notebook REST API v1"
 requires-python = ">=3.11"
 dependencies = [
     "fastmcp>=4.2,<5",

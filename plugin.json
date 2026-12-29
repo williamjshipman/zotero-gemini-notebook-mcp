@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "zotero-gemini-notebook",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Bridge a local Zotero library to the official Gemini Notebook REST API v1 with OCR checks, deduplication, and consolidated manifests.",
   "author": {
     "name": "William Shipman",
@@ -24,7 +24,7 @@
       "interface": {
         "displayName": "Zotero Notebook Bridge",
         "shortDescription": "Sync local Zotero papers and annotations to Gemini Notebook.",
-        "longDescription": "Path-based MCP server and skills that upload local Zotero PDFs (up to 200 MiB) to the official Gemini Notebook REST API v1 with OCR text-layer checks, SHA-256 and citekey deduplication, consolidated Markdown notes bundles, and CSV bibliography manifests.",
+        "longDescription": "MCP server and skills that upload papers by Zotero item key, or local PDFs (up to 200 MiB) to the official Gemini Notebook REST API v1 with OCR text-layer checks, SHA-256 and citekey deduplication, consolidated Markdown notes bundles, and CSV bibliography manifests.",
         "developerName": "William Shipman",
         "category": "Research",
         "capabilities": [

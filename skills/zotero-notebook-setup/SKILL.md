@@ -24,7 +24,7 @@ uv run --quiet --frozen --no-dev --project "<PLUGIN_ROOT>" zotero-nb-mcp --docto
 output.) This inspects platform, auto-discovered Zotero `storage` / linked
 attachment paths from `prefs.js`, token and ADC presence (boolean only), client
 secret presence (boolean only), GCP project ID, and ledger location without ever
-reading secret contents.
+reading secret contents. It also reports whether Zotero's local API is available.
 
 ## 2. Save persistent shared configuration
 
@@ -75,4 +75,5 @@ Expected output: `Auth OK. Accessible notebooks: <N>`.
 | `HTTP 404 Account not found` | Sign in to Gemini Notebook once in a browser with that Google account first. |
 | `Access denied: ... outside ZOTERO_NB_ALLOWED_ROOTS` | Add the directory (or linked attachment base path) to `ZOTERO_NB_ALLOWED_ROOTS`. |
 | `appears to lack an OCR text layer` | Run OCR locally (e.g., `ocrmypdf`), or ask the user before passing `allow_scanned=true`. |
+| `Cannot reach Zotero` or `Zotero's local API is turned off` | Start Zotero 7 or later, then tick **Settings > Advanced > Allow other applications on this computer to communicate with Zotero**. Only `contribute_zotero_items` needs this. |
 | `No valid Gemini Notebook credentials found` | Re-run `--auth` or `gcloud auth application-default login` with the `notebook` scope. |

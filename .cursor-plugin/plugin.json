@@ -1,7 +1,7 @@
 {
   "name": "zotero-gemini-notebook",
   "displayName": "Zotero Notebook Bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Bridge a local Zotero library to the official Gemini Notebook REST API v1 with OCR checks, deduplication, and consolidated manifests.",
   "author": {
     "name": "William Shipman",

@@ -1,0 +1,429 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from conftest import make_blank_pdf, make_text_pdf
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
+from test_mcp_server import _as_dict, _make_runtime, _MockNotebookBackend
+
+from zotero_nb_mcp import server, zotero
+from zotero_nb_mcp.config import Settings
+from zotero_nb_mcp.doctor import format_doctor_report, run_doctor
+from zotero_nb_mcp.zotero import (
+    ZoteroError,
+    ZoteroItemError,
+    ZoteroLibrary,
+    path_from_file_url,
+)
+
+NB = "notebooks/nb1"
+
+
+class FakeZotero:
+    """In-memory stand-in for Zotero's local API, with the behaviour seen in Zotero 10."""
+
+    def __init__(self) -> None:
+        self.items: dict[str, dict] = {}
+        self.file_urls: dict[str, str] = {}
+        self.collections: dict[str, str] = {}
+        self.status = 200
+        self.version = "3"
+        self.requests: list[httpx.Request] = []
+
+    def add(self, key: str, item_type: str, *, parsed_date: str = "", **data: object) -> str:
+        meta = {"parsedDate": parsed_date} if parsed_date else {}
+        self.items[key] = {
+            "key": key,
+            "meta": meta,
+            "data": {"key": key, "itemType": item_type, **data},
+        }
+        return key
+
+    def add_file(self, key: str, path: Path, parent: str | None = None, **data: object) -> str:
+        fields: dict[str, object] = {
+            "linkMode": "imported_file",
+            "contentType": "application/pdf",
+            "filename": path.name,
+            "title": "PDF",
+            **data,
+        }
+        if parent:
+            fields["parentItem"] = parent
+        self.file_urls[key] = path.as_uri()
+        return self.add(key, "attachment", **fields)
+
+    def annotate(self, key: str, parent: str, kind: str, sort: str, **data: object) -> str:
+        fields = {f"annotation{name}": value for name, value in data.items()}
+        return self.add(
+            key,
+            "annotation",
+            parentItem=parent,
+            annotationType=kind,
+            annotationSortIndex=sort,
+            **fields,
+        )
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        headers = {"Zotero-API-Version": self.version}
+        if self.status != 200:
+            return httpx.Response(self.status, headers=headers, text="nope")
+        parts = request.url.path.removeprefix("/api/users/0/").split("/")
+        not_found = httpx.Response(404, headers=headers, text="Not found")
+
+        if parts == ["groups"]:
+            return httpx.Response(200, headers=headers, json=[])
+        if parts[0] == "collections":
+            found = [{"key": k, "data": {"key": k, "name": n}} for k, n in self.collections.items()]
+            if len(parts) == 1:
+                return httpx.Response(200, headers=headers, json=found)
+            match = next((c for c in found if c["key"] == parts[1]), None)
+            return httpx.Response(200, headers=headers, json=match) if match else not_found
+
+        item = self.items.get(parts[1])
+        if item is None:
+            return not_found
+        if parts[2:] == ["children"]:
+            # Annotations are left out unless they are asked for by type.
+            wanted = request.url.params.get("itemType")
+            children = [
+                i
+                for i in self.items.values()
+                if i["data"].get("parentItem") == parts[1]
+                and (
+                    i["data"]["itemType"] == wanted
+                    if wanted
+                    else i["data"]["itemType"] != "annotation"
+                )
+            ]
+            return httpx.Response(200, headers=headers, json=children)
+        if parts[2:] == ["file", "view", "url"]:
+            if parts[1] not in self.file_urls:
+                return httpx.Response(400, headers=headers, text="Not a file attachment")
+            return httpx.Response(200, headers=headers, text=self.file_urls[parts[1]])
+        return httpx.Response(200, headers=headers, json=item)
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeZotero:
+    library = FakeZotero()
+    monkeypatch.setattr(
+        zotero,
+        "_new_client",
+        lambda timeout: httpx.Client(
+            base_url=zotero.API_BASE, transport=httpx.MockTransport(library.handler)
+        ),
+    )
+    return library
+
+
+@pytest.fixture
+def storage(tmp_path: Path) -> Path:
+    path = tmp_path / "storage"
+    path.mkdir()
+    return path
+
+
+@pytest.fixture
+def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _MockNotebookBackend:
+    mock = _MockNotebookBackend()
+    monkeypatch.setattr(server, "_runtime", _make_runtime(tmp_path, mock, monkeypatch))
+    return mock
+
+
+def _paper(fake: FakeZotero, key: str, citekey: str, title: str, **data: object) -> str:
+    return fake.add(key, "journalArticle", citationKey=citekey, title=title, **data)
+
+
+async def _contribute(*keys: str, **kwargs: object) -> dict:
+    async with Client(server.mcp) as client:
+        result = await client.call_tool(
+            "contribute_zotero_items",
+            {"notebook_name": NB, "item_keys": list(keys), **kwargs},
+        )
+    return _as_dict(result)
+
+
+def test_metadata_comes_from_zotero(fake: FakeZotero, storage: Path) -> None:
+    fake.collections = {"COLLAAAA": "Sampling", "COLLBBBB": "Assays"}
+    _paper(
+        fake,
+        "ITEM0001",
+        "smith2021",
+        "Sampling of <i>ores</i>",
+        parsed_date="2021-05",
+        date="5/2021",
+        creators=[
+            {"creatorType": "editor", "firstName": "Ed", "lastName": "Itor"},
+            {"creatorType": "author", "firstName": "Jo", "lastName": "Smith"},
+            {"creatorType": "author", "name": "Mintek"},
+        ],
+        publicationTitle="Journal of Assays",
+        DOI="https://doi.org/10.1234/abc",
+        url="https://example.org/paper",
+        tags=[{"tag": "xrf"}, {"tag": "assay", "type": 1}],
+        collections=["COLLAAAA", "COLLBBBB"],
+    )
+    pdf = make_text_pdf(storage / "smith 2021 #1 é.pdf")
+    fake.add_file("FILE0001", pdf, "ITEM0001")
+
+    with ZoteroLibrary() as library:
+        item = library.resolve("ITEM0001")
+        by_attachment = library.resolve("FILE0001")
+
+    assert Path(item.file_path) == pdf
+    meta = item.metadata
+    assert meta.citekey == "smith2021"
+    assert meta.zotero_key == "ITEM0001"
+    assert meta.title == "Sampling of ores"
+    assert meta.authors == ["Jo Smith", "Mintek"]
+    assert (meta.year, meta.venue, meta.doi) == (2021, "Journal of Assays", "10.1234/abc")
+    assert str(meta.url) == "https://example.org/paper"
+    assert meta.tags == ["assay", "xrf"]
+    assert meta.collections == ["Assays", "Sampling"]
+    assert meta.display_name_override is None
+    assert item.notes_markdown is None
+    assert by_attachment == item
+
+
+def test_messy_optional_metadata_is_dropped(fake: FakeZotero, storage: Path) -> None:
+    fake.add(
+        "ITEM0001",
+        "book",
+        title="T" * 600,
+        date="n.d.",
+        DOI="not a doi",
+        url="see library",
+        creators=[{"creatorType": "editor", "firstName": "", "lastName": "Solo"}],
+        extra="Citation Key: old2001key\nother: x",
+        tags=[{"tag": "  "}],
+        collections=["GONE0000"],
+    )
+    fake.add_file("FILE0001", make_text_pdf(storage / "a.pdf"), "ITEM0001")
+    with ZoteroLibrary() as library:
+        meta = library.resolve("ITEM0001").metadata
+    assert meta.citekey == "old2001key"
+    assert meta.title == "T" * 500
+    assert meta.authors == ["Solo"]
+    assert (meta.year, meta.doi, meta.url) == (None, None, None)
+    assert (meta.tags, meta.collections) == ([], [])
+
+
+def test_highlights_become_sorted_notes(fake: FakeZotero, storage: Path) -> None:
+    _paper(fake, "ITEM0001", "smith2021", "Sampling")
+    pdf = fake.add_file("FILE0001", make_text_pdf(storage / "a.pdf"), "ITEM0001")
+    fake.annotate(
+        "ANNO0002", pdf, "note", "00008|000001|00001", Comment="Check\nthis", PageLabel=""
+    )
+    fake.annotate(
+        "ANNO0001",
+        pdf,
+        "highlight",
+        "00002|000251|00015",
+        Text="Key  finding",
+        Comment="Agree",
+        PageLabel="iii",
+    )
+    fake.annotate("ANNO0003", pdf, "ink", "00001|000001|00001", PageLabel="2")
+    fake.annotate("ANNO0004", pdf, "image", "00009|000001|00001", Comment="Figure", PageLabel="10")
+
+    with ZoteroLibrary() as library:
+        notes = library.resolve("ITEM0001").notes_markdown
+        without = library.resolve("ITEM0001", include_highlights=False).notes_markdown
+    assert notes == (
+        "### Highlights and comments\n\n"
+        '- p. iii: "Key finding"\n  - Comment: Agree\n'
+        "- p. 9 (note): Check this\n"
+        "- p. 10 (image): Figure"
+    )
+    assert without is None
+
+
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        ("NOSUCH00", "group libraries"),
+        ("COLLAAAA", "is a collection"),
+        ("TRASH000", "trash"),
+        ("NOTE0000", "is a note"),
+        ("NOPDF000", "no PDF"),
+        ("LINK0000", "web link"),
+        ("LOST0000", "not available on this computer"),
+    ],
+)
+def test_items_that_cannot_be_used(fake: FakeZotero, storage: Path, key: str, message: str) -> None:
+    fake.collections = {"COLLAAAA": "Everything"}
+    _paper(fake, "TRASH000", "t", "Trashed", deleted=True)
+    fake.add("NOTE0000", "note", note="<p>x</p>")
+    _paper(fake, "NOPDF000", "n", "No PDF")
+    text = storage / "a.txt"
+    text.write_text("x", encoding="utf-8")
+    fake.add_file("TEXT0000", text, "NOPDF000", contentType="text/plain")
+    fake.add_file("OLDPDF00", make_text_pdf(storage / "old.pdf"), "NOPDF000", deleted=True)
+    fake.add("LINK0000", "attachment", linkMode="linked_url", contentType="application/pdf")
+    fake.add_file("LOST0000", storage / "lost.pdf")
+    fake.file_urls["LOST0000"] = "false"
+
+    with ZoteroLibrary() as library, pytest.raises(ZoteroItemError, match=message) as exc:
+        library.resolve(key)
+    if key == "NOPDF000":
+        assert "TEXT0000 (a.txt)" in str(exc.value)
+        assert "OLDPDF00" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("status", "version", "message"),
+    [(403, "3", "Allow other applications"), (501, "4", "version"), (200, "4", "version")],
+)
+def test_unusable_api_stops_with_clear_message(
+    fake: FakeZotero, status: int, version: str, message: str
+) -> None:
+    fake.status, fake.version = status, version
+    with ZoteroLibrary() as library, pytest.raises(ZoteroError, match=message) as exc:
+        library.resolve("ITEM0001")
+    assert not isinstance(exc.value, ZoteroItemError)
+
+
+def test_client_only_talks_to_this_computer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.undo()  # the real factory, not the one the test suite swaps in
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:8080")
+    with zotero._new_client(1.0) as client:
+        assert client.base_url.host == "127.0.0.1"
+        assert client.follow_redirects is False
+        assert client.trust_env is False
+        assert client.headers["Zotero-API-Version"] == "3"
+
+
+@pytest.mark.parametrize(
+    ("url", "windows", "expected"),
+    [
+        ("file:///C:/My%20Papers/50%25%20%231.pdf", True, "C:/My Papers/50% #1.pdf"),
+        ("file:///home/me/%C3%A9t%C3%A9.pdf", False, "/home/me/été.pdf"),
+        ("file://server/share/a.pdf", True, "//server/share/a.pdf"),
+        ("file://///server/share/a.pdf", True, "//server/share/a.pdf"),
+    ],
+)
+def test_path_from_file_url(url: str, windows: bool, expected: str) -> None:
+    assert path_from_file_url(url, windows=windows) == expected
+
+
+@pytest.mark.parametrize("url", ["", "false", "http://x/a.pdf", "file://server/a.pdf"])
+def test_path_from_file_url_rejects_other_values(url: str) -> None:
+    assert path_from_file_url(url, windows=False) is None
+
+
+@pytest.mark.asyncio
+async def test_items_upload_in_order_with_partial_failures(
+    fake: FakeZotero, storage: Path, backend: _MockNotebookBackend, tmp_path: Path
+) -> None:
+    _paper(fake, "ITEM0001", "smith2021", "Sampling")
+    pdf = fake.add_file("FILE0001", make_text_pdf(storage / "a.pdf"), "ITEM0001")
+    fake.annotate("ANNO0001", pdf, "highlight", "00000|000001|00001", Text="Hi", PageLabel="1")
+    _paper(fake, "ITEM0002", "jones2020", "Outside")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    fake.add_file("FILE0002", make_text_pdf(outside / "b.pdf", "x" * 80), "ITEM0002")
+
+    result = await _contribute("NOSUCH00", "item0001", "ITEM0002", "ITEM0001")
+
+    assert [i["item_key"] for i in result["items"]] == ["NOSUCH00", "ITEM0001", "ITEM0002"]
+    assert [i["status"] for i in result["items"]] == ["failed", "uploaded", "failed"]
+    assert (result["uploaded"], result["skipped"], result["failed"]) == (1, 0, 2)
+    assert result["items"][0]["file_path"] is None
+    assert "ZOTERO_NB_ALLOWED_ROOTS" in result["items"][2]["error"]
+    uploads = [u["displayName"] for u in backend.uploads]
+    assert "smith2021 — Sampling" in uploads
+    assert not any("jones2020" in name for name in uploads)
+    assert '"Hi"' in backend.text_creates[0]["content"]
+
+    before = (len(backend.uploads), len(backend.text_creates))
+    again = await _contribute("ITEM0001")
+    assert again["items"][0]["status"] == "skipped_duplicate"
+    assert (len(backend.uploads), len(backend.text_creates)) == before
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_sent_when_no_item_resolves(
+    fake: FakeZotero, backend: _MockNotebookBackend
+) -> None:
+    fake.collections = {"COLLAAAA": "Everything"}
+    result = await _contribute("COLLAAAA")
+    assert (result["uploaded"], result["failed"]) == (0, 1)
+    assert backend.uploads == [] and backend.text_creates == []
+
+
+@pytest.mark.asyncio
+async def test_several_pdfs_need_a_choice_and_do_not_shadow_each_other(
+    fake: FakeZotero, storage: Path, backend: _MockNotebookBackend
+) -> None:
+    _paper(fake, "ITEM0001", "smith2021", "Sampling")
+    fake.add_file("FILE000A", make_text_pdf(storage / "main.pdf", "main " * 30), "ITEM0001")
+    fake.add_file("FILE000B", make_text_pdf(storage / "supp.pdf", "supp " * 30), "ITEM0001")
+
+    asked = await _contribute("ITEM0001")
+    assert asked["items"][0]["status"] == "failed"
+    assert "FILE000A (main.pdf)" in asked["items"][0]["error"]
+    assert "FILE000B (supp.pdf)" in asked["items"][0]["error"]
+    assert backend.uploads == []
+
+    chosen = await _contribute("FILE000A", "FILE000B", publish_csv_manifest=False)
+    assert [i["status"] for i in chosen["items"]] == ["uploaded", "uploaded"]
+    assert [u["displayName"] for u in backend.uploads] == [
+        "smith2021 — Sampling [main.pdf]",
+        "smith2021 — Sampling [supp.pdf]",
+    ]
+    again = await _contribute("FILE000A", "FILE000B")
+    assert [i["status"] for i in again["items"]] == ["skipped_duplicate"] * 2
+
+
+@pytest.mark.asyncio
+async def test_scanned_pdf_needs_its_own_approval(
+    fake: FakeZotero, storage: Path, backend: _MockNotebookBackend
+) -> None:
+    _paper(fake, "ITEM0001", "scan1", "Scan one")
+    fake.add_file("FILE0001", make_blank_pdf(storage / "one.pdf"), "ITEM0001")
+    _paper(fake, "ITEM0002", "scan2", "Scan two")
+    second = make_blank_pdf(storage / "two.pdf")
+    second.write_bytes(second.read_bytes() + b"\n% two\n")
+    fake.add_file("FILE0002", second, "ITEM0002")
+
+    result = await _contribute("ITEM0001", "ITEM0002", allow_scanned_keys=["ITEM0002"])
+    assert [i["status"] for i in result["items"]] == ["failed", "uploaded"]
+    assert "allow_scanned_keys" in result["items"][0]["error"]
+
+    with pytest.raises(ToolError, match="allow_scanned_keys"):
+        await _contribute("ITEM0001", allow_scanned_keys=["ITEM0009"])
+
+
+@pytest.mark.asyncio
+async def test_zotero_closed_points_to_the_path_tools(backend: _MockNotebookBackend) -> None:
+    # No `fake` fixture: conftest makes every connection to Zotero fail.
+    with pytest.raises(ToolError, match="contribute_zotero_batch"):
+        await _contribute("ITEM0001")
+
+
+def test_doctor_reports_zotero_without_changing_readiness(
+    fake: FakeZotero, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        allowed_roots=(tmp_path,),
+        token_path=tmp_path / "token.json",
+        ledger_db_path=tmp_path / "ledger.db",
+    )
+    (tmp_path / "token.json").write_text("{}", encoding="utf-8")
+    report = run_doctor(settings, home=tmp_path)
+    assert report["zotero_api_available"] is True
+    assert "available" in format_doctor_report(report)
+
+    fake.status = 403
+    disabled = run_doctor(settings, home=tmp_path)
+    assert disabled["zotero_api_available"] is False
+    assert "Allow other applications" in disabled["zotero_api_status"]
+    assert disabled["ready_for_smoke_test"] is report["ready_for_smoke_test"] is True
+    assert disabled["next_steps"] == report["next_steps"]
+    json.dumps(disabled)

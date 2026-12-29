@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 # Prevent FastMCP from loading FASTMCP_* overrides (e.g., FASTMCP_TRANSPORT=http)
 # from an untrusted working-directory .env file.
@@ -22,6 +22,7 @@ os.environ.setdefault("FASTMCP_ENV_FILE", os.devnull)
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 
 from .auth import AuthError, TokenManager, run_interactive_oauth
@@ -54,6 +55,9 @@ from .models import (
     SourceSummary,
     UrlSource,
     ZoteroBatchItem,
+    ZoteroItemOutcome,
+    ZoteroItemsResult,
+    ZoteroKey,
     ZoteroMetadata,
 )
 from .validation import (
@@ -67,6 +71,7 @@ from .validation import (
     sha256_file,
     verify_pdf_text_layer,
 )
+from .zotero import ZoteroError, ZoteroItemError, ZoteroLibrary
 
 logging.basicConfig(
     stream=sys.stderr,
@@ -80,10 +85,12 @@ logger = logging.getLogger("zotero_nb_mcp")
 
 _FALLBACK_INSTRUCTIONS = """# Zotero Notebook Bridge Guardrails
 
-- Always pass absolute local file paths to the `zotero-gemini-notebook` MCP tools instead of reading PDFs or large binary files into model context.
+- For papers in the user's Zotero library, call `contribute_zotero_items` with their 8-character item keys. The server reads the PDF path, metadata, and highlights from the running Zotero, so do not copy them yourself.
+- Pass only items the user chose. Never upload a whole collection by listing all its items unless the user explicitly asks for that.
+- For other files, or when Zotero is not running, pass absolute local file paths to `contribute_zotero_batch` or `contribute_zotero_document`. Never read PDFs or large binary files into model context.
 - Call `list_notebook_sources` before uploading to avoid redundant transfers and inspect existing citekeys.
 - Prefer `contribute_zotero_batch` when ingesting 2 or more local documents so each batch's notes consolidate into one Markdown source and emit one full-ledger CSV manifest snapshot per batch (use `publish_csv_manifest=false` when you want to publish a snapshot later via `publish_ledger_manifest`).
-- Require explicit user confirmation before setting `allow_scanned=true` on PDFs rejected for lacking an OCR text layer.
+- Require explicit user confirmation before setting `allow_scanned=true`, or adding a key to `allow_scanned_keys`, for PDFs rejected for lacking an OCR text layer.
 - Never read, print, paste, commit, or upload OAuth tokens (`token.json`), `client_secret*.json`, or `.env` files.
 """
 
@@ -91,9 +98,9 @@ _FALLBACK_SYNC_SKILL = """# Zotero Notebook Sync
 
 1. Call `list_notebooks` (create via `create_notebook` only when needed).
 2. Call `list_notebook_sources(notebook_name="notebooks/...", force_refresh=True)` to diff existing sources.
-3. For 2+ local files, use `contribute_zotero_batch`; for 1 file, use `contribute_zotero_document`; for URLs/notes, use `upload_url_or_markdown`.
-4. Populate rich `ZoteroMetadata` (`citekey`, `zotero_key`, `title`, `authors`, `year`, `venue`, `doi`, `url`, `collections`, `tags`).
-5. Never pass `allow_scanned=true` without explicit user confirmation.
+3. For papers in Zotero, pass their item keys to `contribute_zotero_items`; it reads files, metadata, and highlights from the running Zotero. Find keys with a Zotero search tool such as zotero-mcp, or ask the user.
+4. For other files, use `contribute_zotero_batch` (2+) or `contribute_zotero_document` (1); for URLs/notes, use `upload_url_or_markdown`. With file paths, populate rich `ZoteroMetadata` (`citekey`, `zotero_key`, `title`, `authors`, `year`, `venue`, `doi`, `url`, `collections`, `tags`).
+5. Never pass `allow_scanned=true` or `allow_scanned_keys` without explicit user confirmation.
 6. Use `get_source_status` to poll processing state and `publish_ledger_manifest` to publish consolidated CSV/notes snapshots.
 """
 
@@ -688,6 +695,216 @@ def _ingest_single_file(
     )
 
 
+def _ingest_batch(
+    rt: _Runtime,
+    *,
+    notebook_name: str,
+    items: list[ZoteroBatchItem],
+    batch_label: str | None,
+    publish_csv_manifest: bool,
+    publish_notes_bundle: bool,
+    force_reupload: bool,
+    deadline: float,
+) -> BatchIngestionResult:
+    """Upload the items in order, with one outcome each, then publish the companion sources."""
+    nb_lock = rt.get_notebook_lock(notebook_name)
+    remote_sources: list[SourceResource] | None = None
+    seen_epoch = -1
+
+    label = "_".join((batch_label or "").strip().split()) or datetime.now(UTC).strftime(
+        "%Y%m%d_%H%M"
+    )
+
+    reserved_companions = int(bool(publish_csv_manifest)) + int(bool(publish_notes_bundle))
+    outcomes: list[BatchItemOutcome] = []
+    notes_entries: list[dict] = []
+    uploaded_count = 0
+    ledger_updated_count = 0
+    abort_reason: str | None = None
+
+    for item in items:
+        if abort_reason is not None:
+            outcomes.append(
+                BatchItemOutcome(
+                    file_path=item.file_path,
+                    status="failed",
+                    error=abort_reason,
+                )
+            )
+            continue
+        remaining_s = deadline - time.monotonic()
+        est_companion_wait = (
+            rt.client.estimate_write_wait(reserved_companions + 1)
+            if reserved_companions > 0
+            else 0.0
+        )
+        if remaining_s < max(10.0, est_companion_wait + 8.0):
+            abort_reason = (
+                "Batch time/rate-limit budget reserved for companion sources; "
+                "re-run for remaining items."
+            )
+            outcomes.append(
+                BatchItemOutcome(
+                    file_path=item.file_path,
+                    status="failed",
+                    error=abort_reason,
+                )
+            )
+            continue
+        item_deadline = deadline - (
+            max(8.0, est_companion_wait + 8.0) if reserved_companions > 0 else 0.0
+        )
+        try:
+            _acquire_lock_bounded(nb_lock, item_deadline, f"ingesting {item.file_path}")
+            try:
+                cur_epoch = rt.get_notebook_epoch(notebook_name)
+                if remote_sources is None or cur_epoch != seen_epoch:
+                    remote_sources = rt.client.list_sources(
+                        notebook_name, force_refresh=True, deadline=item_deadline
+                    )
+                    seen_epoch = rt.get_notebook_epoch(notebook_name)
+                ingested = _ingest_single_file(
+                    rt,
+                    notebook_name=notebook_name,
+                    file_path=item.file_path,
+                    metadata=item.metadata,
+                    notes_markdown=item.notes_markdown,
+                    notes_path=item.notes_path,
+                    allow_scanned=item.allow_scanned,
+                    force_reupload=force_reupload,
+                    remote_sources=remote_sources,
+                    deadline=item_deadline,
+                )
+                seen_epoch = rt.get_notebook_epoch(notebook_name)
+            finally:
+                nb_lock.release()
+            r = ingested.result
+            if r.status == "uploaded":
+                uploaded_count += 1
+                ledger_updated_count += 1
+            elif ingested.notes_updated or ingested.metadata_updated:
+                ledger_updated_count += 1
+            if (
+                (r.status == "uploaded" or ingested.notes_updated)
+                and ingested.notes_markdown
+                and ingested.metadata_json is not None
+            ):
+                meta = ingested.metadata_json
+                notes_entries.append(
+                    {
+                        "citekey": meta.get("citekey"),
+                        "display_name": r.display_name,
+                        "title": meta.get("title"),
+                        "authors": meta.get("authors"),
+                        "year": meta.get("year"),
+                        "doi": meta.get("doi"),
+                        "notes_markdown": ingested.notes_markdown,
+                    }
+                )
+            outcomes.append(
+                BatchItemOutcome(
+                    file_path=item.file_path,
+                    status=r.status,
+                    display_name=r.display_name,
+                    source_name=r.source_name,
+                    state=r.state,
+                    match_type=r.match_type,
+                    mime_type=r.mime_type,
+                    size_bytes=r.size_bytes,
+                    sha256=r.sha256,
+                    notes_captured=r.notes_captured,
+                    error=r.ledger_error,
+                )
+            )
+        except AuthError as exc:
+            abort_reason = f"Stopped batch due to authentication error: {exc}"
+            outcomes.append(
+                BatchItemOutcome(
+                    file_path=item.file_path,
+                    status="failed",
+                    error=str(exc),
+                )
+            )
+        except Exception as exc:
+            outcomes.append(
+                BatchItemOutcome(
+                    file_path=item.file_path,
+                    status="failed",
+                    error=str(exc),
+                )
+            )
+
+    companions = CompanionSourcesResult()
+    if publish_notes_bundle and notes_entries:
+        bundle = build_notes_bundle(notes_entries, heading=f"Zotero Notes — {label}")
+        if bundle:
+            try:
+                src = _upload_markdown_content(
+                    rt,
+                    notebook_name,
+                    display_name=f"zotero_notes_{label}.md",
+                    content=bundle,
+                    deadline=deadline,
+                )
+                companions.notes_source_name = src.name
+            except (
+                ValidationError,
+                AuthError,
+                NotebookAPIError,
+                httpx.HTTPError,
+                OSError,
+            ) as exc:
+                companions.notes_error = (
+                    f"{exc} (Call publish_ledger_manifest with include_all_notes=true "
+                    "to publish notes later.)"
+                )
+
+    if ledger_updated_count > 0 and publish_csv_manifest:
+        try:
+            if remote_sources is None:
+                remote_sources = rt.client.list_sources(
+                    notebook_name, force_refresh=True, deadline=deadline
+                )
+            active_remote_names = {
+                s.name for s in remote_sources if s.state not in ("FAILED", "DELETING")
+            }
+            rows = [
+                row
+                for row in rt.ledger.get_all(notebook_name)
+                if row["source_name"] in active_remote_names
+            ]
+            if rows:
+                src = _upload_csv_string(
+                    rt,
+                    notebook_name=notebook_name,
+                    display_name=f"zotero_index_{label}.csv",
+                    csv_text=build_csv_manifest(rows),
+                    deadline=deadline,
+                )
+                companions.manifest_source_name = src.name
+        except (
+            AuthError,
+            NotebookAPIError,
+            LedgerError,
+            sqlite3.Error,
+            httpx.HTTPError,
+            OSError,
+        ) as exc:
+            companions.manifest_error = (
+                f"{exc} (Call publish_ledger_manifest to publish the CSV manifest later.)"
+            )
+
+    return BatchIngestionResult(
+        notebook_name=notebook_name,
+        batch_label=label,
+        uploaded=uploaded_count,
+        skipped=sum(1 for o in outcomes if o.status == "skipped_duplicate"),
+        failed=sum(1 for o in outcomes if o.status == "failed"),
+        companion_sources=companions,
+        items=outcomes,
+    )
+
+
 @mcp.tool(
     timeout=60,
     annotations={"readOnlyHint": True, "openWorldHint": True},
@@ -909,201 +1126,88 @@ def contribute_zotero_batch(
     except AuthError as exc:
         raise ToolError(str(exc)) from exc
 
-    nb_lock = rt.get_notebook_lock(notebook_name)
-    remote_sources: list[SourceResource] | None = None
-    seen_epoch = -1
-
-    label = "_".join((batch_label or "").strip().split()) or datetime.now(UTC).strftime(
-        "%Y%m%d_%H%M"
+    return _ingest_batch(
+        rt,
+        notebook_name=notebook_name,
+        items=items,
+        batch_label=batch_label,
+        publish_csv_manifest=publish_csv_manifest,
+        publish_notes_bundle=publish_notes_bundle,
+        force_reupload=force_reupload,
+        deadline=deadline,
     )
 
-    reserved_companions = int(bool(publish_csv_manifest)) + int(bool(publish_notes_bundle))
-    outcomes: list[BatchItemOutcome] = []
-    notes_entries: list[dict] = []
-    uploaded_count = 0
-    ledger_updated_count = 0
-    abort_reason: str | None = None
 
-    for item in items:
-        if abort_reason is not None:
-            outcomes.append(
-                BatchItemOutcome(
-                    file_path=item.file_path,
-                    status="failed",
-                    error=abort_reason,
-                )
-            )
-            continue
-        remaining_s = deadline - time.monotonic()
-        est_companion_wait = (
-            rt.client.estimate_write_wait(reserved_companions + 1)
-            if reserved_companions > 0
-            else 0.0
-        )
-        if remaining_s < max(10.0, est_companion_wait + 8.0):
-            abort_reason = (
-                "Batch time/rate-limit budget reserved for companion sources; "
-                "re-run for remaining items."
-            )
-            outcomes.append(
-                BatchItemOutcome(
-                    file_path=item.file_path,
-                    status="failed",
-                    error=abort_reason,
-                )
-            )
-            continue
-        item_deadline = deadline - (
-            max(8.0, est_companion_wait + 8.0) if reserved_companions > 0 else 0.0
-        )
-        try:
-            _acquire_lock_bounded(nb_lock, item_deadline, f"ingesting {item.file_path}")
-            try:
-                cur_epoch = rt.get_notebook_epoch(notebook_name)
-                if remote_sources is None or cur_epoch != seen_epoch:
-                    remote_sources = rt.client.list_sources(
-                        notebook_name, force_refresh=True, deadline=item_deadline
-                    )
-                    seen_epoch = rt.get_notebook_epoch(notebook_name)
-                ingested = _ingest_single_file(
-                    rt,
-                    notebook_name=notebook_name,
-                    file_path=item.file_path,
-                    metadata=item.metadata,
-                    notes_markdown=item.notes_markdown,
-                    notes_path=item.notes_path,
-                    allow_scanned=item.allow_scanned,
-                    force_reupload=force_reupload,
-                    remote_sources=remote_sources,
-                    deadline=item_deadline,
-                )
-                seen_epoch = rt.get_notebook_epoch(notebook_name)
-            finally:
-                nb_lock.release()
-            r = ingested.result
-            if r.status == "uploaded":
-                uploaded_count += 1
-                ledger_updated_count += 1
-            elif ingested.notes_updated or ingested.metadata_updated:
-                ledger_updated_count += 1
-            if (
-                (r.status == "uploaded" or ingested.notes_updated)
-                and ingested.notes_markdown
-                and ingested.metadata_json is not None
-            ):
-                meta = ingested.metadata_json
-                notes_entries.append(
-                    {
-                        "citekey": meta.get("citekey"),
-                        "display_name": r.display_name,
-                        "title": meta.get("title"),
-                        "authors": meta.get("authors"),
-                        "year": meta.get("year"),
-                        "doi": meta.get("doi"),
-                        "notes_markdown": ingested.notes_markdown,
-                    }
-                )
-            outcomes.append(
-                BatchItemOutcome(
-                    file_path=item.file_path,
-                    status=r.status,
-                    display_name=r.display_name,
-                    source_name=r.source_name,
-                    state=r.state,
-                    match_type=r.match_type,
-                    mime_type=r.mime_type,
-                    size_bytes=r.size_bytes,
-                    sha256=r.sha256,
-                    notes_captured=r.notes_captured,
-                    error=r.ledger_error,
-                )
-            )
-        except AuthError as exc:
-            abort_reason = f"Stopped batch due to authentication error: {exc}"
-            outcomes.append(
-                BatchItemOutcome(
-                    file_path=item.file_path,
-                    status="failed",
-                    error=str(exc),
-                )
-            )
-        except Exception as exc:
-            outcomes.append(
-                BatchItemOutcome(
-                    file_path=item.file_path,
-                    status="failed",
-                    error=str(exc),
-                )
-            )
+@mcp.tool(
+    timeout=None,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
+)
+def contribute_zotero_items(
+    notebook_name: NotebookName,
+    item_keys: Annotated[list[ZoteroKey], Field(min_length=1)],
+    include_highlights: bool = True,
+    allow_scanned_keys: list[ZoteroKey] | None = None,
+    batch_label: str | None = None,
+    publish_csv_manifest: bool = True,
+    publish_notes_bundle: bool = True,
+    force_reupload: bool = False,
+) -> ZoteroItemsResult:
+    """Upload chosen papers by Zotero item key; the running Zotero supplies everything else.
 
-    companions = CompanionSourcesResult()
-    if publish_notes_bundle and notes_entries:
-        bundle = build_notes_bundle(notes_entries, heading=f"Zotero Notes — {label}")
-        if bundle:
-            try:
-                src = _upload_markdown_content(
-                    rt,
-                    notebook_name,
-                    display_name=f"zotero_notes_{label}.md",
-                    content=bundle,
-                    deadline=deadline,
-                )
-                companions.notes_source_name = src.name
-            except (
-                ValidationError,
-                AuthError,
-                NotebookAPIError,
-                httpx.HTTPError,
-                OSError,
-            ) as exc:
-                companions.notes_error = (
-                    f"{exc} (Call publish_ledger_manifest with include_all_notes=true "
-                    "to publish notes later.)"
-                )
+    Looks up each item's PDF, metadata, and highlights in the user's personal library, then
+    uploads like contribute_zotero_batch. Pass keys of individual items, not collections. If an
+    item has several PDFs, the error lists their attachment keys; pass the one the user wants.
+    Add a key to allow_scanned_keys only after the user approved uploading that scanned PDF.
+    """
+    keys = list(dict.fromkeys(item_keys))
+    allow_scanned = set(allow_scanned_keys or ())
+    if unknown := sorted(allow_scanned.difference(keys)):
+        raise ToolError(f"allow_scanned_keys must also be in item_keys: {', '.join(unknown)}")
 
-    if ledger_updated_count > 0 and publish_csv_manifest:
-        try:
-            if remote_sources is None:
-                remote_sources = rt.client.list_sources(
-                    notebook_name, force_refresh=True, deadline=deadline
-                )
-            active_remote_names = {
-                s.name for s in remote_sources if s.state not in ("FAILED", "DELETING")
-            }
-            rows = [
-                row
-                for row in rt.ledger.get_all(notebook_name)
-                if row["source_name"] in active_remote_names
-            ]
-            if rows:
-                src = _upload_csv_string(
-                    rt,
-                    notebook_name=notebook_name,
-                    display_name=f"zotero_index_{label}.csv",
-                    csv_text=build_csv_manifest(rows),
-                    deadline=deadline,
-                )
-                companions.manifest_source_name = src.name
-        except (
-            AuthError,
-            NotebookAPIError,
-            LedgerError,
-            sqlite3.Error,
-            httpx.HTTPError,
-            OSError,
-        ) as exc:
-            companions.manifest_error = (
-                f"{exc} (Call publish_ledger_manifest to publish the CSV manifest later.)"
-            )
+    try:
+        rt = _get_runtime()
+        deadline = time.monotonic() + rt.settings.upload_timeout_seconds
+    except AuthError as exc:
+        raise ToolError(str(exc)) from exc
 
-    return BatchIngestionResult(
+    found: dict[str, ZoteroBatchItem] = {}
+    outcomes: dict[str, ZoteroItemOutcome] = {}
+    try:
+        with ZoteroLibrary() as library:
+            for key in keys:
+                try:
+                    item = library.resolve(key, include_highlights=include_highlights)
+                except ZoteroItemError as exc:
+                    outcomes[key] = ZoteroItemOutcome(item_key=key, status="failed", error=str(exc))
+                    continue
+                item.allow_scanned = key in allow_scanned
+                found[key] = item
+    except ZoteroError as exc:
+        raise ToolError(
+            f"{exc} Nothing was uploaded. Without Zotero, pass file paths to "
+            "contribute_zotero_batch instead."
+        ) from exc
+
+    batch = _ingest_batch(
+        rt,
         notebook_name=notebook_name,
-        batch_label=label,
-        uploaded=uploaded_count,
-        skipped=sum(1 for o in outcomes if o.status == "skipped_duplicate"),
-        failed=sum(1 for o in outcomes if o.status == "failed"),
-        companion_sources=companions,
-        items=outcomes,
+        items=list(found.values()),
+        batch_label=batch_label,
+        publish_csv_manifest=publish_csv_manifest,
+        publish_notes_bundle=publish_notes_bundle,
+        force_reupload=force_reupload,
+        deadline=deadline,
+    )
+    for key, outcome in zip(found, batch.items, strict=True):
+        outcomes[key] = ZoteroItemOutcome(item_key=key, **outcome.model_dump())
+        if outcome.error and "allow_scanned=true" in outcome.error:
+            outcomes[key].error = outcome.error.replace(
+                "allow_scanned=true", f"allow_scanned_keys=['{key}']"
+            )
+    return ZoteroItemsResult(
+        **batch.model_dump(exclude={"items", "failed"}),
+        failed=sum(1 for o in outcomes.values() if o.status == "failed"),
+        items=[outcomes[key] for key in keys],
     )
 
 

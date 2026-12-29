@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal, overload
 
 from .config import ADC_SCOPES, USER_ENV_FILE, Settings
+from .zotero import check_zotero_api
 
 _PREF_RE = re.compile(
     r'user_pref\(\s*"(extensions\.zotero\.(?:dataDir|baseAttachmentPath))"\s*,\s*"((?:\\.|[^"\\])*)"\s*\)\s*;'
@@ -193,6 +194,8 @@ def run_doctor(
     )
     ledger_exists = settings.ledger_db_path.is_file()
     ready = bool(token_exists or adc_exists)
+    # Optional, so it is reported on its own and never becomes a next step.
+    zotero_ok, zotero_status = check_zotero_api()
 
     next_steps: list[str] = []
     if not allowed_roots:
@@ -231,6 +234,8 @@ def run_doctor(
         "allowed_roots": allowed_roots,
         "discovered_zotero_roots": [str(p) for p in discovered],
         "discovery_warnings": discovery_warnings,
+        "zotero_api_available": zotero_ok,
+        "zotero_api_status": zotero_status,
         "token_path": str(settings.token_path),
         "token_exists": token_exists,
         "adc_path": str(adc_path) if adc_path else None,
@@ -257,6 +262,7 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         f"User env file:          {report['user_env_file']} ({'found' if report['user_env_file_exists'] else 'absent'})",
         f"Allowed roots:          {', '.join(report['allowed_roots']) or '(unset)'}",
         f"Discovered Zotero dirs: {', '.join(report['discovered_zotero_roots']) or '(none found)'}",
+        f"Zotero local API:       {report['zotero_api_status']}",
         f"OAuth token:            {report['token_path']} ({'found' if report['token_exists'] else 'absent'})",
         f"ADC credentials:        {report['adc_path'] or '(not found)'} ({'found' if report['adc_exists'] else 'absent'})",
         f"Client secret:          {report['client_secret_path'] or '(unset)'} ({'found' if report['client_secret_exists'] else 'absent'})",

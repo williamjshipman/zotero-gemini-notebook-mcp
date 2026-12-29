@@ -248,7 +248,7 @@ async def test_mcpb_manifest_matches_server_tools() -> None:
     async with Client(server.mcp) as client:
         live_tools = {t.name for t in await client.list_tools()}
     assert declared_tools == live_tools
-    assert len(declared_tools) == 8
+    assert len(declared_tools) == 9
 
 
 def test_skills_frontmatter_and_icons() -> None:
