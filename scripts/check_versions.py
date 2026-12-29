@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Verify identical version strings across pyproject.toml, Python package, and all manifests."""
+"""Verify identical version strings across pyproject.toml and all manifests."""
 
 from __future__ import annotations
 
 import argparse
-import ast
 import json
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -21,26 +21,12 @@ JSON_MANIFESTS = (
 
 
 def _read_pyproject_version(path: Path) -> str:
+    """Return the version as the manifests and tags spell it (0.3.0-rc1, not PEP 440's 0.3.0rc1)."""
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     version = data.get("project", {}).get("version")
     if not isinstance(version, str) or not version.strip():
         raise ValueError(f"Missing string [project].version in {path}")
-    return version.strip()
-
-
-def _read_init_version(path: Path) -> str:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Name)
-                    and target.id == "__version__"
-                    and isinstance(node.value, ast.Constant)
-                    and isinstance(node.value.value, str)
-                ):
-                    return node.value.value.strip()
-    raise ValueError(f"Missing string __version__ assignment in {path}")
+    return re.sub(r"(?<=\d)(?=(a|b|rc)\d+$)", "-", version.strip())
 
 
 def _read_json_version(path: Path) -> str:
@@ -55,9 +41,6 @@ def collect_versions(repo_root: Path) -> dict[str, str]:
     repo_root = repo_root.resolve()
     versions: dict[str, str] = {
         "pyproject.toml": _read_pyproject_version(repo_root / "pyproject.toml"),
-        "src/zotero_nb_mcp/__init__.py": _read_init_version(
-            repo_root / "src" / "zotero_nb_mcp" / "__init__.py"
-        ),
     }
     for rel in JSON_MANIFESTS:
         versions[rel] = _read_json_version(repo_root / rel)

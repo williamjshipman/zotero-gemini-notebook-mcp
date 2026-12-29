@@ -190,12 +190,22 @@ uv run zotero-nb-mcp --help
 - **Releases (`.github/workflows/release.yml`):** runs on `v*.*.*` tags (or manual `workflow_dispatch` dry-runs) — verifies all checks across **Ubuntu & Windows (3.11, 3.12) + macOS (3.12)** and checks tag-to-manifest version parity, then publishes a GitHub Release with wheel, sdist, `.mcpb`, Claude Desktop skill `.zip` archives, and `SHA256SUMS.txt`. Tags containing `-` (e.g., `v0.3.0-rc1`) are published as pre-releases.
 - **Dependency updates (`.github/dependabot.yml`):** weekly PRs for `github-actions` and `uv`.
 
-To cut a release, bump the version across all 8 files verified by `scripts/check_versions.py`, commit, and push a matching tag:
+The version is defined in `pyproject.toml`. The six plugin manifests need their own copy, so set it everywhere (including `uv.lock`) with one command instead of editing files by hand:
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+uv run python scripts/set_version.py 0.3.0      # pre-releases: 0.3.0-rc1
 ```
+
+`main` only accepts pull requests, so commit the bump on a branch and merge it once CI passes. Then tag the merged commit:
+
+```bash
+git switch main
+git pull
+git tag v0.3.0
+git push origin v0.3.0
+```
+
+Release tags cannot be moved or deleted. If a release needs a fix, publish a new version.
 
 ## License
 
