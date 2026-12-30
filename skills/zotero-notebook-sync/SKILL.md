@@ -30,6 +30,8 @@ into context to upload them.
 
 4. **Choose the right ingestion tool**
    - **Papers in the user's personal Zotero library:** call `contribute_zotero_items` with their keys. If an item has several PDFs, the error lists their attachment keys; ask the user which one to upload, then pass that key. The user's highlights, comments, and attached notes are uploaded too; set `include_highlights=false` or `include_notes=false` if they do not want that.
+     - Notes that Zotero added on import, such as arXiv comments, are left out; `imported_notes_skipped` counts them. Set `include_imported_notes=true` only if the user asks for them.
+     - `linked_pages` lists project pages, code, and videos that the notes link to. Set `include_linked_pages=true` only if the user wants them as sources, because each page takes up a source. Report pages with status `failed`; the user has to remove those sources in Gemini Notebook.
    - **Zotero not running, group libraries, or files outside Zotero:** use the file path tools below.
    - **2 or more local files:** prefer `contribute_zotero_batch`. It runs SHA-256 + remote deduplication (skipping `FAILED` sources), OCR checks on new PDFs, rate-limited resumable uploads, and consolidates this batch's notes into **one** Markdown source plus **one** full-ledger CSV manifest snapshot per batch (preserving notebook source slots). Pass `publish_csv_manifest=false` across multiple sub-batches and call `publish_ledger_manifest` once at the end to avoid cumulative CSV snapshots piling up.
    - **1 local file:** call `contribute_zotero_document` (optionally with `wait_for_active=true` if the user wants immediate confirmation, or `upload_notes_separately=true` only when requested).

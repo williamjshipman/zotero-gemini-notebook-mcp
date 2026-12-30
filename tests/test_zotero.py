@@ -11,8 +11,11 @@ from fastmcp.exceptions import ToolError
 from test_mcp_server import _as_dict, _make_runtime, _MockNotebookBackend
 
 from zotero_nb_mcp import server, zotero
+from zotero_nb_mcp.auth import AuthError
+from zotero_nb_mcp.client import NotebookAPIError
 from zotero_nb_mcp.config import Settings
 from zotero_nb_mcp.doctor import format_doctor_report, run_doctor
+from zotero_nb_mcp.ledger import IngestionLedger
 from zotero_nb_mcp.zotero import (
     ZoteroError,
     ZoteroItemError,
@@ -297,6 +300,66 @@ def test_notes_are_added_after_highlights(fake: FakeZotero, storage: Path) -> No
         assert library.resolve("ITEM0001", include_notes=False).notes_markdown == highlights
 
 
+_ADDED = "2024-01-01T00:00:00Z"
+
+
+def _add_note(fake: FakeZotero, key: str, text: str, **data: object) -> None:
+    fields = {"dateAdded": _ADDED, "dateModified": _ADDED, **data}
+    fake.add(key, "note", parentItem="ITEM0001", note=text, **fields)
+
+
+@pytest.mark.parametrize(
+    ("text", "changes", "catalog", "imported"),
+    [
+        # Text in a form that only Zotero's importers write, whenever it was saved.
+        ("Comment: 5 pages", {"dateAdded": "2025-01-01T00:00:00Z"}, "", True),
+        ("Comment: Submitted to ICML 2020", {}, "arXiv.org", True),
+        ("<p>Comment: NIPS 2013</p>", {"dateModified": "2025-01-01T00:00:00Z"}, "", True),
+        ("<h2>Other</h2>\n30 pages, 3 figures", {}, "DOI.org (Datacite)", True),
+        ("<h2>Classifications</h2>\nE21B33/035: Well heads", {}, "", True),
+        ("[TLDR] A new method.", {}, "Semantic Scholar", True),
+        # The same words typed in Zotero's note editor.
+        ('<div data-schema-version="9"><p>Comment: I doubt this</p></div>', {}, "", False),
+        # Plain catalogue text saved along with the paper.
+        ("Includes index", {"dateAdded": "2024-01-01T00:00:04Z"}, "Library of Congress", True),
+        ("Includes index", {"dateAdded": "2024-01-01T00:01:00Z"}, "Library of Congress", False),
+        ("Includes index", {"dateModified": "2024-03-01T00:00:00Z"}, "Library of Congress", False),
+        ("Includes index", {}, "", False),
+        ("Includes index", {"dateAdded": ""}, "Library of Congress", False),
+        ("Includes index", {"dateModified": "soon"}, "Library of Congress", False),
+        # Another program can save its findings together with the paper.
+        ("<p>R2 0.97 on 80 samples. Verified via Exa.</p>", {}, "DOI.org (Crossref)", False),
+        ("<h2>Other thoughts</h2><p>Mine</p>", {}, "", False),
+    ],
+)
+def test_imported_notes_are_left_out(
+    fake: FakeZotero, storage: Path, text: str, changes: dict, catalog: str, imported: bool
+) -> None:
+    _paper(fake, "ITEM0001", "smith2021", "Sampling", dateAdded=_ADDED, libraryCatalog=catalog)
+    fake.add_file("FILE0001", make_text_pdf(storage / "a.pdf"), "ITEM0001")
+    _add_note(fake, "NOTE0001", text, **changes)
+    with ZoteroLibrary() as library:
+        item = library.resolve("ITEM0001")
+        everything = library.resolve("ITEM0001", include_imported_notes=True)
+    assert (item.notes_markdown is None) is imported
+    assert item.imported_notes_skipped == int(imported)
+    assert everything.notes_markdown is not None
+    assert everything.imported_notes_skipped == 0
+
+
+def test_links_are_found_in_all_notes(fake: FakeZotero, storage: Path) -> None:
+    _paper(fake, "ITEM0001", "smith2021", "Sampling", url="https://jmlr.org/papers/v17")
+    fake.add_file("FILE0001", make_text_pdf(storage / "a.pdf"), "ITEM0001")
+    _add_note(fake, "NOTE0001", "Comment: Code: https://github.com/a/b")
+    _add_note(fake, "NOTE0002", "<p>Code: http://github.com/a/b/ Site: https://x.org</p>")
+    _add_note(fake, "NOTE0003", "<p>http://jmlr.org/papers/v17/</p>")  # the paper itself
+    with ZoteroLibrary() as library:
+        for include_notes in (True, False):
+            item = library.resolve("ITEM0001", include_notes=include_notes)
+            assert item.page_links == ["https://github.com/a/b", "https://x.org"]
+            assert item.imported_notes_skipped == int(include_notes)
+
+
 @pytest.mark.parametrize(
     ("key", "message"),
     [
@@ -417,6 +480,156 @@ async def test_notes_reach_the_notebook_without_uploading_the_pdf_again(
     assert result["items"][0]["notes_captured"] is True
     assert "My view" in backend.text_creates[0]["content"]
     assert [u for u in backend.uploads if u["mimeType"] == "application/pdf"] == pdfs
+
+
+@pytest.fixture
+def linked(
+    fake: FakeZotero, storage: Path, backend: _MockNotebookBackend, monkeypatch: pytest.MonkeyPatch
+) -> _MockNotebookBackend:
+    """Two papers whose notes link to the same page. The first links to three more."""
+    monkeypatch.setattr(server, "_PAGE_CHECK_S", 0.0)
+    for n, links in (
+        (1, "github.com/a/b https://x.org/1 https://x.org/2 https://x.org/3"),
+        (2, ""),
+    ):
+        _paper(fake, f"ITEM000{n}", f"smith202{n}", f"Paper {n}")
+        pdf = make_text_pdf(storage / f"{n}.pdf", f"paper {n} " * 20)
+        fake.add_file(f"FILE000{n}", pdf, f"ITEM000{n}")
+        text = f"Comment: {links or 'Code: https://GitHub.com/a/b/'}"
+        fake.add(f"NOTE000{n}", "note", parentItem=f"ITEM000{n}", note=text)
+    return backend
+
+
+def _pages(result: dict, index: int = 0) -> dict[str, str]:
+    return {p["url"]: p["status"] for p in result["items"][index]["linked_pages"]}
+
+
+@pytest.mark.asyncio
+async def test_linked_pages_are_only_listed_by_default(linked: _MockNotebookBackend) -> None:
+    result = await _contribute("ITEM0002")
+    assert _pages(result) == {"https://GitHub.com/a/b/": "found"}
+    assert result["items"][0]["imported_notes_skipped"] == 1
+    assert linked.web_creates == [] and linked.text_creates == []
+
+
+@pytest.mark.asyncio
+async def test_linked_pages_are_added_once(linked: _MockNotebookBackend) -> None:
+    result = await _contribute("ITEM0001", "ITEM0002", include_linked_pages=True)
+    assert _pages(result, 0) == {
+        "https://github.com/a/b": "added",
+        "https://x.org/1": "added",
+        "https://x.org/2": "added",
+        "https://x.org/3": "found",  # over the limit per paper
+    }
+    assert _pages(result, 1) == {"https://GitHub.com/a/b/": "already_present"}
+    assert [(w["url"], w["displayName"]) for w in linked.web_creates] == [
+        ("https://github.com/a/b", "github.com/a/b — linked from smith2021"),
+        ("https://x.org/1", "x.org/1 — linked from smith2021"),
+        ("https://x.org/2", "x.org/2 — linked from smith2021"),
+    ]
+
+    again = await _contribute("ITEM0001", "ITEM0002", include_linked_pages=True)
+    assert set(_pages(again).values()) == {"already_present", "found"}
+    assert len(linked.web_creates) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_page_listed_under_its_address_is_recognised(
+    linked: _MockNotebookBackend,
+) -> None:
+    # Gemini Notebook does this with YouTube videos, whatever name was asked for.
+    name = f"{NB}/sources/video"
+    linked.sources[name] = {"name": name, "displayName": "http://github.com/a/b", "state": "ACTIVE"}
+    result = await _contribute("ITEM0002", include_linked_pages=True)
+    assert result["items"][0]["linked_pages"][0]["source_name"] == name
+    assert linked.web_creates == []
+
+
+@pytest.mark.asyncio
+async def test_a_linked_page_does_not_pass_for_the_paper(
+    linked: _MockNotebookBackend, tmp_path: Path
+) -> None:
+    await _contribute("ITEM0002", include_linked_pages=True)
+    page = linked.web_creates[0]["name"]
+    # Another computer: no ledger, the PDF is gone, and the API leaves out the page's type.
+    linked.sources = {page: {**linked.sources[page], "mimeType": None}}
+    server._runtime.ledger = IngestionLedger(tmp_path / "other.db")
+    result = await _contribute("ITEM0002")
+    assert result["items"][0]["status"] == "uploaded"
+
+
+@pytest.mark.asyncio
+async def test_unreadable_page_is_reported_and_not_tried_again(
+    linked: _MockNotebookBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = linked.handler
+
+    def unreachable(request: httpx.Request) -> httpx.Response:
+        response = original(request)
+        for source in linked.sources.values():
+            if source["mimeType"] == "text/html" and request.method == "POST":
+                source.update(state="FAILED", error={"message": "The source is unreachable."})
+        return response
+
+    server._runtime.client._http = httpx.Client(transport=httpx.MockTransport(unreachable))
+    # The answer to the request itself still says PROCESSING, as with the real service.
+    create = server._runtime.client.create_web_source
+    monkeypatch.setattr(
+        server._runtime.client,
+        "create_web_source",
+        lambda *a, **k: create(*a, **k).model_copy(update={"state": "PROCESSING"}),
+    )
+
+    result = await _contribute("ITEM0002", include_linked_pages=True)
+    assert result["items"][0]["status"] == "uploaded"
+    page = result["items"][0]["linked_pages"][0]
+    assert (page["status"], page["state"]) == ("failed", "FAILED")
+    assert "unreachable" in page["error"]
+
+    again = await _contribute("ITEM0002", include_linked_pages=True)
+    page = again["items"][0]["linked_pages"][0]
+    assert page["status"] == "failed" and "force_reupload" in page["error"]
+    assert len(linked.web_creates) == 1
+
+    await _contribute("ITEM0002", include_linked_pages=True, force_reupload=True)
+    assert len(linked.web_creates) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "attempts"),
+    [(NotebookAPIError("no room"), 3), (RuntimeError("odd"), 3), (AuthError("signed out"), 1)],
+)
+async def test_page_errors_do_not_change_the_papers_result(
+    linked: _MockNotebookBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    attempts: int,
+) -> None:
+    calls: list[str] = []
+
+    def refuse(notebook: str, url: str, *_: object, **__: object) -> None:
+        calls.append(url)
+        raise error
+
+    monkeypatch.setattr(server._runtime.client, "create_web_source", refuse)
+    result = await _contribute("ITEM0001", include_linked_pages=True)
+    assert (result["uploaded"], result["failed"]) == (1, 0)
+    pages = result["items"][0]["linked_pages"]
+    assert [p["status"] for p in pages] == ["failed"] * 3 + ["found"]
+    assert all(str(error) in p["error"] for p in pages[:3])
+    assert len(calls) == attempts
+
+
+@pytest.mark.asyncio
+async def test_pages_of_a_paper_that_failed_are_not_added(
+    linked: _MockNotebookBackend, storage: Path
+) -> None:
+    make_blank_pdf(storage / "2.pdf")
+    result = await _contribute("ITEM0002", include_linked_pages=True)
+    assert result["items"][0]["status"] == "failed"
+    assert _pages(result) == {"https://GitHub.com/a/b/": "found"}
+    assert linked.web_creates == []
 
 
 @pytest.mark.asyncio

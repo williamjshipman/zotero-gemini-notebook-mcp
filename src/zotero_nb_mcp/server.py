@@ -34,12 +34,14 @@ from .ledger import (
     build_csv_manifest,
     build_notes_bundle,
 )
+from .links import page_key
 from .models import (
     BatchIngestionResult,
     BatchItemOutcome,
     CompanionSourcesResult,
     DisplayName,
     InlineMarkdownSource,
+    LinkedPage,
     LocalMarkdownSource,
     ManifestPublishResult,
     NotebookListResult,
@@ -71,7 +73,7 @@ from .validation import (
     sha256_file,
     verify_pdf_text_layer,
 )
-from .zotero import ZoteroError, ZoteroItemError, ZoteroLibrary
+from .zotero import ResolvedItem, ZoteroError, ZoteroItemError, ZoteroLibrary
 
 logging.basicConfig(
     stream=sys.stderr,
@@ -87,6 +89,7 @@ _FALLBACK_INSTRUCTIONS = """# Zotero Notebook Bridge Guardrails
 
 - For papers in the user's Zotero library, call `contribute_zotero_items` with their 8-character item keys. The server reads the PDF path, metadata, highlights, and notes from the running Zotero, so do not copy them yourself.
 - Pass only items the user chose. Never upload a whole collection by listing all its items unless the user explicitly asks for that.
+- Set `include_linked_pages=true` only when the user wants the web pages linked in their notes as sources. Otherwise, mention the `linked_pages` found if they look useful.
 - For other files, or when Zotero is not running, pass absolute local file paths to `contribute_zotero_batch` or `contribute_zotero_document`. Never read PDFs or large binary files into model context.
 - Call `list_notebook_sources` before uploading to avoid redundant transfers and inspect existing citekeys.
 - Prefer `contribute_zotero_batch` when ingesting 2 or more local documents so each batch's notes consolidate into one Markdown source and emit one full-ledger CSV manifest snapshot per batch (use `publish_csv_manifest=false` when you want to publish a snapshot later via `publish_ledger_manifest`).
@@ -98,7 +101,7 @@ _FALLBACK_SYNC_SKILL = """# Zotero Notebook Sync
 
 1. Call `list_notebooks` (create via `create_notebook` only when needed).
 2. Call `list_notebook_sources(notebook_name="notebooks/...", force_refresh=True)` to diff existing sources.
-3. For papers in Zotero, pass their item keys to `contribute_zotero_items`; it reads files, metadata, highlights, and notes from the running Zotero. Find keys with a Zotero search tool such as zotero-mcp, or ask the user.
+3. For papers in Zotero, pass their item keys to `contribute_zotero_items`; it reads files, metadata, highlights, and notes from the running Zotero. Find keys with a Zotero search tool such as zotero-mcp, or ask the user. Set `include_linked_pages=true` only if the user wants the pages linked in their notes as sources.
 4. For other files, use `contribute_zotero_batch` (2+) or `contribute_zotero_document` (1); for URLs/notes, use `upload_url_or_markdown`. With file paths, populate rich `ZoteroMetadata` (`citekey`, `zotero_key`, `title`, `authors`, `year`, `venue`, `doi`, `url`, `collections`, `tags`).
 5. Never pass `allow_scanned=true` or `allow_scanned_keys` without explicit user confirmation.
 6. Use `get_source_status` to poll processing state and `publish_ledger_manifest` to publish consolidated CSV/notes snapshots.
@@ -145,6 +148,9 @@ def prompt_zotero_notebook_setup() -> str:
 
 
 _SHORT_TOOL_DEADLINE_S = 52.0
+_MAX_PAGES_PER_ITEM = 3
+_PAGE_CHECK_S = 12.0  # an unreachable page is reported a few seconds after it was added
+_PAGE_POLL_INTERVAL_S = 2.0
 
 
 def _configure_utf8_stream(stream: object) -> None:
@@ -905,6 +911,94 @@ def _ingest_batch(
     )
 
 
+def _add_linked_pages(
+    rt: _Runtime,
+    notebook_name: str,
+    wanted: list[tuple[LinkedPage, str]],
+    *,
+    retry_failed: bool,
+    deadline: float,
+) -> None:
+    """Add pages, each given with the ID of its paper, and record the results in them.
+
+    Never raises: the papers are already uploaded, and their results must reach the caller.
+    """
+    nb_lock = rt.get_notebook_lock(notebook_name)
+    stop_reason: str | None = None
+    try:
+        _acquire_lock_bounded(nb_lock, deadline, "adding linked pages")
+        try:
+            sources = rt.client.list_sources(notebook_name, force_refresh=True, deadline=deadline)
+            # Pages are recognised by the address at the start of their name. Of several sources
+            # with one address, a readable one counts.
+            known = {
+                page_key(s.display_name or ""): s
+                for s in sorted(sources, key=lambda s: s.state != "FAILED")
+                if s.state != "DELETING"
+            }
+            for page, paper_id in wanted:
+                if stop_reason:
+                    page.status, page.error = "failed", stop_reason
+                    continue
+                key = page_key(page.url)
+                source = known.get(key)
+                if source and not (source.state == "FAILED" and retry_failed):
+                    page.source_name, page.state = source.name, source.state
+                    page.status = "already_present"
+                    if source.state == "FAILED":
+                        page.status = "failed"
+                        page.error = (
+                            "Gemini Notebook could not read this page earlier. The failed source "
+                            "can be removed in Gemini Notebook; force_reupload=true tries again."
+                        )
+                    continue
+                try:
+                    # The address comes first: a name starting with the citekey would make the
+                    # page look like the paper itself.
+                    source = rt.client.create_web_source(
+                        notebook_name,
+                        page.url,
+                        f"{key} — linked from {paper_id}",
+                        deadline=deadline,
+                    )
+                except AuthError as exc:
+                    stop_reason = f"Stopped adding pages due to authentication error: {exc}"
+                    page.status, page.error = "failed", stop_reason
+                    continue
+                except Exception as exc:
+                    page.status, page.error = "failed", str(exc)
+                    continue
+                rt.bump_notebook_epoch(notebook_name)
+                known[key] = source
+                page.status, page.source_name, page.state = "added", source.name, source.state
+        finally:
+            nb_lock.release()
+    except Exception as exc:
+        for page, _ in wanted:
+            page.status, page.error = "failed", str(exc)
+        return
+
+    check_until = min(deadline, time.monotonic() + _PAGE_CHECK_S)
+    while pending := [page for page, _ in wanted if page.state == "PROCESSING"]:
+        try:
+            sources = rt.client.list_sources(notebook_name, force_refresh=True, deadline=deadline)
+        except Exception as exc:
+            logger.warning("Could not check the added pages: %s", exc)
+            return
+        by_name = {s.name: s for s in sources}
+        for page in pending:
+            if source := by_name.get(page.source_name or ""):
+                page.state = source.state
+                if source.state == "FAILED":
+                    page.status = "failed"
+                    page.error = str(
+                        (source.error or {}).get("message") or "Gemini Notebook rejected this page."
+                    )
+        if time.monotonic() + _PAGE_POLL_INTERVAL_S > check_until:
+            return
+        time.sleep(_PAGE_POLL_INTERVAL_S)
+
+
 @mcp.tool(
     timeout=60,
     annotations={"readOnlyHint": True, "openWorldHint": True},
@@ -1147,6 +1241,8 @@ def contribute_zotero_items(
     item_keys: Annotated[list[ZoteroKey], Field(min_length=1)],
     include_highlights: bool = True,
     include_notes: bool = True,
+    include_imported_notes: bool = False,
+    include_linked_pages: bool = False,
     allow_scanned_keys: list[ZoteroKey] | None = None,
     batch_label: str | None = None,
     publish_csv_manifest: bool = True,
@@ -1156,9 +1252,14 @@ def contribute_zotero_items(
     """Upload chosen papers by Zotero item key; the running Zotero supplies everything else.
 
     Looks up each item's PDF, metadata, highlights, and attached notes in the user's personal
-    library, then uploads like contribute_zotero_batch. Pass keys of individual items, not collections. If an
-    item has several PDFs, the error lists their attachment keys; pass the one the user wants.
-    Add a key to allow_scanned_keys only after the user approved uploading that scanned PDF.
+    library, then uploads like contribute_zotero_batch. Pass keys of individual items, not
+    collections. If an item has several PDFs, the error lists their attachment keys; pass the one
+    the user wants. Add a key to allow_scanned_keys only after the user approved uploading that
+    scanned PDF.
+
+    Notes that Zotero added on import, such as arXiv comments, are left out and counted in
+    imported_notes_skipped. Links in notes to project pages, code, or videos are listed in
+    linked_pages. Set include_linked_pages only if the user wants them as sources of their own.
     """
     keys = list(dict.fromkeys(item_keys))
     allow_scanned = set(allow_scanned_keys or ())
@@ -1171,7 +1272,7 @@ def contribute_zotero_items(
     except AuthError as exc:
         raise ToolError(str(exc)) from exc
 
-    found: dict[str, ZoteroBatchItem] = {}
+    found: dict[str, ResolvedItem] = {}
     outcomes: dict[str, ZoteroItemOutcome] = {}
     try:
         with ZoteroLibrary() as library:
@@ -1181,6 +1282,7 @@ def contribute_zotero_items(
                         key,
                         include_highlights=include_highlights,
                         include_notes=include_notes,
+                        include_imported_notes=include_imported_notes,
                     )
                 except ZoteroItemError as exc:
                     outcomes[key] = ZoteroItemOutcome(item_key=key, status="failed", error=str(exc))
@@ -1196,19 +1298,34 @@ def contribute_zotero_items(
     batch = _ingest_batch(
         rt,
         notebook_name=notebook_name,
-        items=list(found.values()),
+        items=[*found.values()],
         batch_label=batch_label,
         publish_csv_manifest=publish_csv_manifest,
         publish_notes_bundle=publish_notes_bundle,
         force_reupload=force_reupload,
         deadline=deadline,
     )
-    for key, outcome in zip(found, batch.items, strict=True):
-        outcomes[key] = ZoteroItemOutcome(item_key=key, **outcome.model_dump())
+    wanted_pages: list[tuple[LinkedPage, str]] = []
+    for (key, item), outcome in zip(found.items(), batch.items, strict=True):
+        pages = [LinkedPage(url=url) for url in item.page_links]
+        outcomes[key] = ZoteroItemOutcome(
+            item_key=key,
+            imported_notes_skipped=item.imported_notes_skipped,
+            linked_pages=pages,
+            **outcome.model_dump(),
+        )
+        if include_linked_pages and outcome.status != "failed":
+            paper_id = item.metadata.citekey or item.metadata.zotero_key or key
+            wanted_pages += [(page, paper_id) for page in pages[:_MAX_PAGES_PER_ITEM]]
         if outcome.error and "allow_scanned=true" in outcome.error:
             outcomes[key].error = outcome.error.replace(
                 "allow_scanned=true", f"allow_scanned_keys=['{key}']"
             )
+    if wanted_pages:
+        # After the papers, so that pages never use up their time or write allowance.
+        _add_linked_pages(
+            rt, notebook_name, wanted_pages, retry_failed=force_reupload, deadline=deadline
+        )
     return ZoteroItemsResult(
         **batch.model_dump(exclude={"items", "failed"}),
         failed=sum(1 for o in outcomes.values() if o.status == "failed"),

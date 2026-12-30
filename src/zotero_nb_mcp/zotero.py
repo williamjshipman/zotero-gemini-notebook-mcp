@@ -5,15 +5,18 @@ from __future__ import annotations
 import logging
 import os
 import re
+from datetime import datetime
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import unquote
 
 import httpx
+from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 
 from .config import MAX_DISPLAY_NAME
+from .links import find_page_links, page_key
 from .models import ZoteroBatchItem, ZoteroMetadata
 
 logger = logging.getLogger("zotero_nb_mcp")
@@ -30,6 +33,13 @@ _ENABLE_HINT = (
 )
 _MARKUP_RE = re.compile(r"</?(?:i|b|sub|sup|span)\b[^>]*>", re.IGNORECASE)
 _PDF_SORT_INDEX_RE = re.compile(r"(\d+)\|\d+\|\d+")
+# How the notes written by Zotero's importers start: arXiv, Semantic Scholar, DataCite, patents, RIS.
+_IMPORTED_NOTE_RE = re.compile(
+    r"Comment: |\[TLDR\] "
+    r"|#+ (?:Other|SeriesInformation|TechnicalInfo|TableOfContents|Classifications)\n"
+    r"|The following values have no corresponding Zotero field:"
+)
+_SAME_TIME_S = 5
 _VENUE_FIELDS = (
     "publicationTitle",
     "proceedingsTitle",
@@ -49,6 +59,13 @@ class ZoteroError(RuntimeError):
 
 class ZoteroItemError(ZoteroError):
     """One Zotero item cannot be turned into an upload."""
+
+
+class ResolvedItem(ZoteroBatchItem):
+    """An upload, with what its notes contained besides the text to upload."""
+
+    page_links: list[str] = Field(default_factory=list)
+    imported_notes_skipped: int = 0
 
 
 def _new_client(timeout: float) -> httpx.Client:
@@ -278,6 +295,38 @@ def note_to_markdown(html: str) -> str:
     return parser.markdown()
 
 
+def _seconds_between(start: object, end: object) -> float | None:
+    try:
+        return (
+            datetime.fromisoformat(str(end)) - datetime.fromisoformat(str(start))
+        ).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_imported(note: dict[str, Any], text: str, parent: dict[str, Any]) -> bool:
+    """Tell whether a note came with the paper's import rather than from the user.
+
+    Saving time alone does not tell: other programs also add a paper and their findings together.
+    """
+    html = str(note.get("note") or "")
+    if "data-schema-version" in html:
+        return False  # written in Zotero's note editor
+    if _IMPORTED_NOTE_RE.match(text):
+        return True
+    # Library catalogues have no fixed wording, but their notes are plain text, never edited.
+    if re.search(r"<(?:p|div|h\d)", html) or not parent.get("libraryCatalog"):
+        return False
+    since_parent = _seconds_between(parent.get("dateAdded"), note.get("dateAdded"))
+    edited_after = _seconds_between(note.get("dateAdded"), note.get("dateModified"))
+    return (
+        since_parent is not None
+        and edited_after is not None
+        and abs(since_parent) <= _SAME_TIME_S
+        and edited_after <= _SAME_TIME_S
+    )
+
+
 class ZoteroLibrary:
     """Look up files, metadata, highlights, and notes in the user's personal Zotero library."""
 
@@ -430,8 +479,8 @@ class ZoteroLibrary:
             ]
         )
 
-    def _notes(self, item_key: str) -> list[str]:
-        """Return the notes attached to an item, oldest first, one Markdown section each."""
+    def _notes(self, item_key: str) -> list[tuple[dict[str, Any], str]]:
+        """Return the notes attached to an item and their Markdown, oldest first."""
         children = self._json(f"/items/{item_key}/children", itemType="note") or []
         notes = [
             child["data"]
@@ -439,12 +488,17 @@ class ZoteroLibrary:
             if child["data"].get("itemType") == "note" and not child["data"].get("deleted")
         ]
         notes.sort(key=lambda note: (str(note.get("dateAdded") or ""), note["key"]))
-        texts = (note_to_markdown(str(note.get("note") or "")) for note in notes)
-        return [f"### Note\n\n{text}" for text in texts if text]
+        texts = ((note, note_to_markdown(str(note.get("note") or ""))) for note in notes)
+        return [(note, text) for note, text in texts if text]
 
     def resolve(
-        self, key: str, *, include_highlights: bool = True, include_notes: bool = True
-    ) -> ZoteroBatchItem:
+        self,
+        key: str,
+        *,
+        include_highlights: bool = True,
+        include_notes: bool = True,
+        include_imported_notes: bool = False,
+    ) -> ResolvedItem:
         """Build an upload from the key of an item, or of one of its attachments."""
         item = self._item(key)
         kind = item["data"]["itemType"]
@@ -478,12 +532,25 @@ class ZoteroLibrary:
         sections: list[str | None] = []
         if include_highlights:
             sections.append(self._highlights(attachment["key"]))
-        if include_notes:
-            sections.extend(self._notes(item["key"]))
-        return ZoteroBatchItem(
+        parent = item["data"]
+        skipped = 0
+        links: dict[str, str] = {}
+        for note, text in self._notes(item["key"]):
+            for url in find_page_links(text):
+                links.setdefault(page_key(url), url)
+            if not include_notes:
+                continue
+            if not include_imported_notes and _is_imported(note, text, parent):
+                skipped += 1
+            else:
+                sections.append(f"### Note\n\n{text}")
+        links.pop(page_key(str(parent.get("url") or "")), None)
+        return ResolvedItem(
             file_path=path,
             metadata=metadata,
             notes_markdown="\n\n".join(filter(None, sections)) or None,
+            page_links=list(links.values()),
+            imported_notes_skipped=skipped,
         )
 
 

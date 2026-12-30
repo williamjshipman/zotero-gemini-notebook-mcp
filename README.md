@@ -32,7 +32,9 @@ This server does not search your library. To let the agent find papers by topic,
 Good to know:
 
 - **Your choice only:** collection keys are rejected, so a notebook is not flooded by accident.
-- **Your notes are uploaded too:** highlights and comments made in Zotero's reader, and the notes attached to a paper, are sent to Gemini Notebook as Markdown. Pass `include_highlights=false` or `include_notes=false` to leave them out. This includes notes that Zotero added on import, such as arXiv comments. Highlights saved inside the PDF by another program, images in notes, and standalone notes are not included.
+- **Your notes are uploaded too:** highlights and comments made in Zotero's reader, and the notes attached to a paper, are sent to Gemini Notebook as Markdown. Pass `include_highlights=false` or `include_notes=false` to leave them out. Highlights saved inside the PDF by another program, images in notes, and standalone notes are not included.
+- **Imported notes are left out:** Zotero adds notes of its own on import, such as arXiv comments ("12 pages, submitted to ICML") and library catalogue remarks. They are recognised by their form, not by what they say, and `imported_notes_skipped` counts them per paper. Pass `include_imported_notes=true` to send them too.
+- **Linked web pages are optional:** notes often link to a project page, code, or a video. The result lists these under `linked_pages`, including links in imported notes. Pass `include_linked_pages=true` to add up to three per paper as sources of their own, named like `github.com/owner/repo — linked from smith2021`. Pages that are already there are not added again. Some sites cannot be read by Gemini Notebook; such a page is reported as failed, and you have to remove its source in Gemini Notebook yourself.
 - **Several PDFs:** if an item has more than one, the tool lists them and asks for the attachment key.
 - **Personal library only:** group libraries are not supported yet.
 - **Access:** the server only reads from Zotero, and `ZOTERO_NB_ALLOWED_ROOTS` still decides which folders files may come from.
@@ -184,7 +186,7 @@ All installed plugin hosts automatically read persistent user settings from `~/.
 2. `create_notebook` — Create a new topic-scoped Gemini Notebook.
 3. `list_notebook_sources` — List existing sources in a notebook so agents can diff before uploading.
 4. `get_source_status` — Check processing state (`PROCESSING`, `ACTIVE`, `FAILED`) for a source.
-5. `contribute_zotero_items` — Upload chosen papers by Zotero item key. The running Zotero supplies the file, metadata, highlights, and attached notes; everything else works like `contribute_zotero_batch`.
+5. `contribute_zotero_items` — Upload chosen papers by Zotero item key. The running Zotero supplies the file, metadata, highlights, and attached notes, and optionally the web pages linked in those notes; everything else works like `contribute_zotero_batch`.
 6. `contribute_zotero_document` — Upload a single local document by path (up to 200 MiB) with path sandboxing, OCR text-layer check, SHA-256/citekey/remote dedup, optional separate notes upload, and optional `wait_for_active` polling.
 7. `contribute_zotero_batch` — Ingest a batch of local Zotero items in one call, consolidating this batch's notes into one Markdown source and one full-ledger CSV manifest snapshot per batch (pass `publish_csv_manifest=false` to publish once via `publish_ledger_manifest`).
 8. `publish_ledger_manifest` — Upload a consolidated bibliography CSV (and optional full notes snapshot) from the local SQLite ledger.
