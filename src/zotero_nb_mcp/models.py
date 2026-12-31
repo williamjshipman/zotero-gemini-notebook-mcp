@@ -303,10 +303,9 @@ class SingleDocumentResult(BaseModel):
     error: dict[str, Any] | None = None
 
 
-class BatchItemOutcome(BaseModel):
+class _ItemOutcome(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    file_path: str
     status: Literal["uploaded", "skipped_duplicate", "failed"]
     display_name: str | None = None
     source_name: str | None = None
@@ -319,6 +318,29 @@ class BatchItemOutcome(BaseModel):
     error: str | None = None
 
 
+class BatchItemOutcome(_ItemOutcome):
+    file_path: str
+
+
+class LinkedPage(BaseModel):
+    """A web page that a paper's notes link to. "found" means that it was not added."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    status: Literal["found", "added", "already_present", "failed"] = "found"
+    source_name: str | None = None
+    state: SourceState | None = None
+    error: str | None = None
+
+
+class ZoteroItemOutcome(_ItemOutcome):
+    item_key: str
+    file_path: str | None = None
+    imported_notes_skipped: int = 0
+    linked_pages: list[LinkedPage] = Field(default_factory=list)
+
+
 class CompanionSourcesResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -328,7 +350,7 @@ class CompanionSourcesResult(BaseModel):
     manifest_error: str | None = None
 
 
-class BatchIngestionResult(BaseModel):
+class _IngestionResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     notebook_name: str
@@ -337,7 +359,14 @@ class BatchIngestionResult(BaseModel):
     skipped: int
     failed: int
     companion_sources: CompanionSourcesResult
+
+
+class BatchIngestionResult(_IngestionResult):
     items: list[BatchItemOutcome]
+
+
+class ZoteroItemsResult(_IngestionResult):
+    items: list[ZoteroItemOutcome]
 
 
 class ManifestPublishResult(BaseModel):

@@ -218,6 +218,7 @@ async def test_mcp_tool_discovery_and_basic_tools(
             "create_notebook",
             "list_notebook_sources",
             "get_source_status",
+            "contribute_zotero_items",
             "contribute_zotero_document",
             "contribute_zotero_batch",
             "publish_ledger_manifest",

@@ -1,4 +1,4 @@
-"""Path-based FastMCP 4 wrapper for the Gemini Notebook REST API v1."""
+"""FastMCP 4 wrapper for the Gemini Notebook REST API v1."""
 
 from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
 from importlib.metadata import version as _version

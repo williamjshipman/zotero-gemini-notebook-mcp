@@ -2,7 +2,27 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
+import pytest
 from pypdf import PdfWriter
+
+from zotero_nb_mcp import zotero
+
+
+@pytest.fixture(autouse=True)
+def _no_real_zotero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests away from a Zotero that happens to be running on this computer."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    monkeypatch.setattr(
+        zotero,
+        "_new_client",
+        lambda timeout: httpx.Client(
+            base_url=zotero.API_BASE, transport=httpx.MockTransport(refuse)
+        ),
+    )
 
 
 def make_text_pdf(
