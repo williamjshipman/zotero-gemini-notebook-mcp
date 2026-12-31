@@ -95,11 +95,11 @@ def path_from_file_url(url: str, *, windows: bool = os.name == "nt") -> str | No
     except UnicodeDecodeError:
         return None
     if not windows:
-        path = re.sub(r"^localhost(?=/)", "", path)
+        path = re.sub(r"^localhost(?=/)", "", path, flags=re.IGNORECASE)
         return path if path.startswith("/") else None
     if not path.strip("/"):
         return None
-    drive_path = re.fullmatch(r"(?:localhost)?/*([A-Za-z]:[/\\].*)", path, re.DOTALL)
+    drive_path = re.fullmatch(r"(?:localhost)?/*([a-z]:[/\\].*)", path, re.DOTALL | re.IGNORECASE)
     # Anything else is a network share. Keep it recognisable as one for the allowed-roots check.
     return drive_path[1] if drive_path else "//" + path.lstrip("/")
 

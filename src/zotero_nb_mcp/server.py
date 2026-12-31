@@ -920,6 +920,10 @@ def _pages_by_address(sources: list[SourceResource]) -> dict[str, SourceResource
     return {page_key(s.display_name or ""): s for s in ordered if s.state != "DELETING"}
 
 
+def _page_error(source: SourceResource) -> str:
+    return str((source.error or {}).get("message") or "Gemini Notebook rejected this page.")
+
+
 def _add_linked_pages(
     rt: _Runtime,
     notebook_name: str,
@@ -959,8 +963,11 @@ def _add_linked_pages(
                     if source.state == "FAILED":
                         page.status = "failed"
                         page.error = (
-                            "Gemini Notebook could not read this page earlier. The failed source "
-                            "can be removed in Gemini Notebook; force_reupload=true tries again."
+                            _page_error(source)
+                            if key in added
+                            else "Gemini Notebook could not read this page earlier. The failed "
+                            "source can be removed in Gemini Notebook; force_reupload=true tries "
+                            "again."
                         )
                     continue
                 try:
@@ -980,6 +987,8 @@ def _add_linked_pages(
                     page.status, page.error = "failed", str(exc)
                     continue
                 page.status, page.source_name, page.state = "added", source.name, source.state
+                if source.state == "FAILED":
+                    page.status, page.error = "failed", _page_error(source)
                 added[key] = source
                 rt.bump_notebook_epoch(notebook_name)
                 seen_epoch += 1  # if others changed the notebook too, this differs from the epoch
@@ -1003,9 +1012,7 @@ def _add_linked_pages(
                 page.state = source.state
                 if source.state == "FAILED":
                     page.status = "failed"
-                    page.error = str(
-                        (source.error or {}).get("message") or "Gemini Notebook rejected this page."
-                    )
+                    page.error = _page_error(source)
         settled = all(page.state != "PROCESSING" for page in pending)
         if settled or time.monotonic() + _PAGE_POLL_INTERVAL_S > check_until:
             return

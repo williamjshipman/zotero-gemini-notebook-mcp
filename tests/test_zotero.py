@@ -431,6 +431,8 @@ def test_client_only_talks_to_this_computer(monkeypatch: pytest.MonkeyPatch) -> 
         ("file://server/share/a.pdf", True, "//server/share/a.pdf"),
         ("file://///server/share/a.pdf", True, "//server/share/a.pdf"),
         ("file://localhost/C:/a.pdf", True, "C:/a.pdf"),
+        ("file://LOCALHOST/C:/a.pdf", True, "C:/a.pdf"),
+        ("file://LocalHost/home/a.pdf", False, "/home/a.pdf"),
         ("file://localhost/share/a.pdf", True, "//localhost/share/a.pdf"),
         ("file://localhost/home/a.pdf", False, "/home/a.pdf"),
     ],
@@ -712,6 +714,30 @@ async def test_a_page_that_fails_at_once_is_tried_once_per_call(
     assert [w["url"] for w in linked.web_creates].count("https://github.com/a/b") == 1
     assert len(linked.web_creates) == 3
     assert _pages(result, 1) == {"https://GitHub.com/a/b/": "failed"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "message"), [({"message": "unreachable"}, "unreachable"), (None, "rejected")]
+)
+async def test_a_page_refused_in_the_answer_itself_is_reported_as_failed(
+    linked: _MockNotebookBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    error: dict | None,
+    message: str,
+) -> None:
+    create = server._runtime.client.create_web_source
+    monkeypatch.setattr(
+        server._runtime.client,
+        "create_web_source",
+        lambda *a, **k: create(*a, **k).model_copy(update={"state": "FAILED", "error": error}),
+    )
+    result = await _contribute("ITEM0001", "ITEM0002", include_linked_pages=True)
+    page = result["items"][0]["linked_pages"][0]
+    assert (page["status"], page["state"]) == ("failed", "FAILED")
+    assert message in page["error"] and page["source_name"]
+    assert _pages(result, 1) == {"https://GitHub.com/a/b/": "failed"}
+    assert len(linked.web_creates) == 3
 
 
 @pytest.mark.asyncio
