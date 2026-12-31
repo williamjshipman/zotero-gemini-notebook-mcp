@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from ipaddress import ip_address
 
 from pydantic import AnyHttpUrl, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
@@ -14,25 +15,40 @@ _URL_RE = re.compile(
     r"[^\s<>{}\"“”]+",
     re.IGNORECASE,
 )
-_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
+# The address may contain pairs of parentheses, as on Wikipedia.
+_MARKDOWN_LINK_RE = re.compile(
+    r"\[([^\]]*)\]\((https?://(?:[^()\s]|\([^()\s]*\))+)\)", re.IGNORECASE
+)
 _IMPORT_PREFIX_RE = re.compile(r"Comment: |#+ \w+\n")
-# "Project page: ", "Code for our experiments is available at ", also before LaTeX's \url{
+# "Project page: ", "Code for our experiments is available at ", also before <...> and \url{...}
 _LABEL_RE = re.compile(
     r"\b(?:(?:home|web)?pages?|(?:web)?sites?|codes?|codebase|repo(?:sitory)?|videos?|demos?|blog)\b"
-    r"[^.!?;:…\n]{0,60}:?\s*(?:\\(?:url|href)\{)?$",
+    r"[^.!?;:…\n]{0,60}:?\s*(?:<|\\(?:url|href)\{)?$",
     re.IGNORECASE,
 )
 _MOSTLY_URL = 0.5
 _MAX_URL_LENGTH = 300  # leaves room for the rest of a source's display name
+_TRAILING_PUNCTUATION = ".,;:!?'\"]*`\\"
 _PAPER_HOSTS = {"doi.org", "dx.doi.org", "arxiv.org"}
+_LOCAL_SUFFIXES = (".localhost", ".local", ".internal")
 _URL_ADAPTER = TypeAdapter(AnyHttpUrl)
 
 
 def _clean(url: str) -> str:
-    url = url.rstrip(".,;:!?'\"]*`\\")
+    url = url.rstrip(_TRAILING_PUNCTUATION)
     while url.endswith(")") and url.count("(") < url.count(")"):
-        url = url[:-1].rstrip(".,;")
+        url = url[:-1].rstrip(_TRAILING_PUNCTUATION)
     return url
+
+
+def _is_public_host(host: str) -> bool:
+    """Tell whether others can open this host. Names without a dot and IPv6 addresses count as no."""
+    if "." not in host or host.endswith(_LOCAL_SUFFIXES):
+        return False
+    try:
+        return ip_address(host).is_global
+    except ValueError:
+        return True  # a name, not an address
 
 
 def _is_public_page(url: str) -> bool:
@@ -42,16 +58,21 @@ def _is_public_page(url: str) -> bool:
         parsed = _URL_ADAPTER.validate_python(url)
     except PydanticValidationError:
         return False
-    host = (parsed.host or "").removeprefix("www.")
-    return "." in host and host not in _PAPER_HOSTS and not parsed.username and not parsed.password
+    host = (parsed.host or "").rstrip(".").removeprefix("www.")
+    return (
+        _is_public_host(host)
+        and host not in _PAPER_HOSTS
+        and not parsed.username
+        and not parsed.password
+    )
 
 
 def page_key(text: str) -> str:
     """Return a page's address without the parts that vary, from a URL or a source's name."""
     address = text.split(maxsplit=1)[0] if text.strip() else ""
     address = re.sub(r"^(?:https?://)?(?:www\.)?", "", address, flags=re.IGNORECASE)
-    host, slash, rest = address.partition("/")
-    return (host.lower() + slash + rest).rstrip("/")
+    # Only the host ignores case. It can also end at a query, as in "example.org?id=AbC".
+    return re.sub(r"^[^/?#]+", lambda host: host[0].lower(), address).rstrip("/")
 
 
 def find_page_links(note: str) -> list[str]:

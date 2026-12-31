@@ -8,6 +8,7 @@ import re
 from datetime import datetime
 from html import unescape
 from html.parser import HTMLParser
+from pathlib import PurePath
 from typing import Any
 from urllib.parse import unquote
 
@@ -18,6 +19,7 @@ from pydantic import ValidationError as PydanticValidationError
 from .config import MAX_DISPLAY_NAME
 from .links import find_page_links, page_key
 from .models import ZoteroBatchItem, ZoteroMetadata
+from .validation import MIME_OVERRIDES, mime_types_compatible, normalize_mime_type
 
 logger = logging.getLogger("zotero_nb_mcp")
 
@@ -32,6 +34,11 @@ _ENABLE_HINT = (
     "'Allow other applications on this computer to communicate with Zotero'."
 )
 _MARKUP_RE = re.compile(r"</?(?:i|b|sub|sup|span)\b[^>]*>", re.IGNORECASE)
+# Real tags only: plain text can contain "<https://x.org>", "<al@x.org>", or "x <a and y > b".
+_HTML_TAG_RE = re.compile(
+    r"""</?[a-z][\w:-]*(?:\s+[\w:-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))*\s*/?>""", re.IGNORECASE
+)
+_BRACKETED_ADDRESS_RE = re.compile(r"<(?=[^<>\s]*(?:://|@)[^<>\s]*>)")
 _PDF_SORT_INDEX_RE = re.compile(r"(\d+)\|\d+\|\d+")
 # How the notes written by Zotero's importers start: arXiv, Semantic Scholar, DataCite, patents, RIS.
 _IMPORTED_NOTE_RE = re.compile(
@@ -88,8 +95,11 @@ def path_from_file_url(url: str, *, windows: bool = os.name == "nt") -> str | No
     except UnicodeDecodeError:
         return None
     if not windows:
+        path = re.sub(r"^localhost(?=/)", "", path)
         return path if path.startswith("/") else None
-    drive_path = re.fullmatch(r"/*([A-Za-z]:[/\\].*)", path, re.DOTALL)
+    if not path.strip("/"):
+        return None
+    drive_path = re.fullmatch(r"(?:localhost)?/*([A-Za-z]:[/\\].*)", path, re.DOTALL)
     # Anything else is a network share. Keep it recognisable as one for the allowed-roots check.
     return drive_path[1] if drive_path else "//" + path.lstrip("/")
 
@@ -127,6 +137,32 @@ def _is_pdf(attachment: dict[str, Any]) -> bool:
     return attachment.get("contentType") == "application/pdf" or _filename(
         attachment
     ).lower().endswith(".pdf")
+
+
+def _media_type(attachment: dict[str, Any]) -> str | None:
+    """Return the type that an upload of this file gets, which depends on its name."""
+    if _is_pdf(attachment):
+        return "application/pdf"
+    suffix = PurePath(_filename(attachment)).suffix.lower()
+    return MIME_OVERRIDES.get(suffix) or normalize_mime_type(attachment.get("contentType"))
+
+
+def _name_among_siblings(attachment: dict[str, Any], files: list[dict[str, Any]]) -> str | None:
+    """Return what tells a file apart from its paper's other files of that type, if there are any."""
+    own_type = _media_type(attachment)
+    others = [
+        _filename(f).casefold()
+        for f in files
+        if f["key"] != attachment["key"]
+        and own_type
+        and (other_type := _media_type(f))
+        and mime_types_compatible(own_type, other_type)
+    ]
+    if not others:
+        return None
+    name = _filename(attachment)
+    # Zotero keeps each file in a folder of its own, so names can repeat.
+    return f"{name}, {attachment['key']}" if name.casefold() in others else name
 
 
 def _listing(attachments: list[dict[str, Any]]) -> str:
@@ -217,7 +253,7 @@ class _NoteParser(HTMLParser):
         elif tag in self._INLINE and not self._pre:
             self._marks.append((tag, len(self._text)))
         elif tag == "a":
-            self._links.append((dict(attrs).get("href") or "", len(self._text)))
+            self._links.append(((dict(attrs).get("href") or "").strip(), len(self._text)))
         elif tag in ("td", "th"):
             if "".join(self._text).rpartition("\n")[2].strip():
                 self._text.append(" | ")
@@ -250,7 +286,7 @@ class _NoteParser(HTMLParser):
         elif tag == "a" and self._links:
             href, start = self._links.pop()
             text = "".join(self._text[start:])
-            if href.startswith(("http://", "https://")) and text.strip() not in ("", href):
+            if href.lower().startswith(("http://", "https://")) and text.strip() not in ("", href):
                 del self._text[start:]
                 self._text.append(f"[{text.strip()}]({href})")
         elif tag in ("ul", "ol", "blockquote", "pre", "li") or tag in self._HEADINGS:
@@ -287,11 +323,11 @@ class _NoteParser(HTMLParser):
 
 def note_to_markdown(html: str) -> str:
     """Convert a Zotero note to Markdown."""
-    if not re.search(r"</?[a-z][^>]*>", html, re.IGNORECASE):
+    if not _HTML_TAG_RE.search(html):
         # Imported notes are often plain text, where the line breaks matter.
         return "\n".join(" ".join(line.split()) for line in unescape(html).splitlines()).strip()
     parser = _NoteParser()
-    parser.feed(html)
+    parser.feed(_BRACKETED_ADDRESS_RE.sub("&lt;", html))
     return parser.markdown()
 
 
@@ -315,7 +351,7 @@ def _is_imported(note: dict[str, Any], text: str, parent: dict[str, Any]) -> boo
     if _IMPORTED_NOTE_RE.match(text):
         return True
     # Library catalogues have no fixed wording, but their notes are plain text, never edited.
-    if re.search(r"<(?:p|div|h\d)", html) or not parent.get("libraryCatalog"):
+    if re.search(r"<(?:p|div|h\d)\b", html, re.IGNORECASE) or not parent.get("libraryCatalog"):
         return False
     since_parent = _seconds_between(parent.get("dateAdded"), note.get("dateAdded"))
     edited_after = _seconds_between(note.get("dateAdded"), note.get("dateModified"))
@@ -515,15 +551,10 @@ class ZoteroLibrary:
         path = self._file_path(attachment)
         metadata = self._metadata(item)
         if kind == "attachment" and attachment.get("parentItem"):
-            same_type = [
-                f
-                for f in self._files(item["key"])
-                if f.get("contentType") == attachment.get("contentType")
-            ]
-            if len(same_type) > 1:
+            if file_name := _name_among_siblings(attachment, self._files(item["key"])):
                 # Files of one paper share its citekey, which would make the second look like a
                 # duplicate of the first. A name of its own keeps them apart.
-                suffix = f" [{_filename(attachment)}]"[-MAX_DISPLAY_NAME:]
+                suffix = f" [{file_name}]"[-MAX_DISPLAY_NAME:]
                 name = " — ".join(
                     filter(None, (metadata.citekey or metadata.zotero_key, metadata.title))
                 )

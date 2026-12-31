@@ -911,6 +911,15 @@ def _ingest_batch(
     )
 
 
+def _pages_by_address(sources: list[SourceResource]) -> dict[str, SourceResource]:
+    """Index sources by the address at the start of their name, which is how pages are recognised.
+
+    Of several sources with one address, a ready one counts before one in progress or failed.
+    """
+    ordered = sorted(sources, key=lambda s: (s.state != "FAILED", s.state == "ACTIVE"))
+    return {page_key(s.display_name or ""): s for s in ordered if s.state != "DELETING"}
+
+
 def _add_linked_pages(
     rt: _Runtime,
     notebook_name: str,
@@ -924,25 +933,27 @@ def _add_linked_pages(
     Never raises: the papers are already uploaded, and their results must reach the caller.
     """
     nb_lock = rt.get_notebook_lock(notebook_name)
+    known: dict[str, SourceResource] = {}
+    added: dict[str, SourceResource] = {}  # by this call, which never adds a page twice
+    seen_epoch = -1
     stop_reason: str | None = None
-    try:
-        _acquire_lock_bounded(nb_lock, deadline, "adding linked pages")
+    for page, paper_id in wanted:
+        if stop_reason:
+            page.status, page.error = "failed", stop_reason
+            continue
+        key = page_key(page.url)
         try:
-            sources = rt.client.list_sources(notebook_name, force_refresh=True, deadline=deadline)
-            # Pages are recognised by the address at the start of their name. Of several sources
-            # with one address, a readable one counts.
-            known = {
-                page_key(s.display_name or ""): s
-                for s in sorted(sources, key=lambda s: s.state != "FAILED")
-                if s.state != "DELETING"
-            }
-            for page, paper_id in wanted:
-                if stop_reason:
-                    page.status, page.error = "failed", stop_reason
-                    continue
-                key = page_key(page.url)
-                source = known.get(key)
-                if source and not (source.state == "FAILED" and retry_failed):
+            # One turn per page, so that other calls can use the notebook in between.
+            _acquire_lock_bounded(nb_lock, deadline, "adding linked pages")
+            try:
+                epoch = rt.get_notebook_epoch(notebook_name)
+                if epoch != seen_epoch:
+                    known = _pages_by_address(
+                        rt.client.list_sources(notebook_name, force_refresh=True, deadline=deadline)
+                    )
+                    seen_epoch = epoch
+                source = added.get(key) or known.get(key)
+                if source and not (source.state == "FAILED" and retry_failed and key not in added):
                     page.source_name, page.state = source.name, source.state
                     page.status = "already_present"
                     if source.state == "FAILED":
@@ -968,15 +979,16 @@ def _add_linked_pages(
                 except Exception as exc:
                     page.status, page.error = "failed", str(exc)
                     continue
-                rt.bump_notebook_epoch(notebook_name)
-                known[key] = source
                 page.status, page.source_name, page.state = "added", source.name, source.state
-        finally:
-            nb_lock.release()
-    except Exception as exc:
-        for page, _ in wanted:
-            page.status, page.error = "failed", str(exc)
-        return
+                added[key] = source
+                rt.bump_notebook_epoch(notebook_name)
+                seen_epoch += 1  # if others changed the notebook too, this differs from the epoch
+            finally:
+                nb_lock.release()
+        except Exception as exc:
+            stop_reason = str(exc) or type(exc).__name__
+            if page.status == "found":
+                page.status, page.error = "failed", stop_reason
 
     check_until = min(deadline, time.monotonic() + _PAGE_CHECK_S)
     while pending := [page for page, _ in wanted if page.state == "PROCESSING"]:
@@ -994,7 +1006,8 @@ def _add_linked_pages(
                     page.error = str(
                         (source.error or {}).get("message") or "Gemini Notebook rejected this page."
                     )
-        if time.monotonic() + _PAGE_POLL_INTERVAL_S > check_until:
+        settled = all(page.state != "PROCESSING" for page in pending)
+        if settled or time.monotonic() + _PAGE_POLL_INTERVAL_S > check_until:
             return
         time.sleep(_PAGE_POLL_INTERVAL_S)
 
@@ -1319,7 +1332,7 @@ def contribute_zotero_items(
             wanted_pages += [(page, paper_id) for page in pages[:_MAX_PAGES_PER_ITEM]]
         if outcome.error and "allow_scanned=true" in outcome.error:
             outcomes[key].error = outcome.error.replace(
-                "allow_scanned=true", f"allow_scanned_keys=['{key}']"
+                "allow_scanned=true", f'allow_scanned_keys=["{key}"]'
             )
     if wanted_pages:
         # After the papers, so that pages never use up their time or write allowance.

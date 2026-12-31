@@ -252,6 +252,13 @@ def test_highlights_become_sorted_notes(fake: FakeZotero, storage: Path) -> None
     [
         ("Comment: 5 pages, p <6\nsecond line", "Comment: 5 pages, p <6\nsecond line"),
         ("a &lt; b &amp;&nbsp;c", "a < b & c"),
+        ("See <https://github.com/a/b>\nfor code", "See <https://github.com/a/b>\nfor code"),
+        ("Contact <alice@example.com>", "Contact <alice@example.com>"),
+        ("For x <a and y > b", "For x <a and y > b"),
+        ("<p>See <https://x.org/a> or <al@x.org></p>", "See <https://x.org/a> or <al@x.org>"),
+        ('<P CLASS="x">One<BR/>two</P>', "One\ntwo"),
+        ("<jats:p>Text</jats:p>", "Text"),
+        ('<p><a href=" HTTPS://x.org/a\n">site</a></p>', "[site](HTTPS://x.org/a)"),
         (
             '<div data-schema-version="9"><h1>Main</h1>\n<p>One\n two<br>three</p><p> </p></div>',
             "#### Main\n\nOne two\nthree",
@@ -329,6 +336,7 @@ def _add_note(fake: FakeZotero, key: str, text: str, **data: object) -> None:
         ("Includes index", {"dateModified": "soon"}, "Library of Congress", False),
         # Another program can save its findings together with the paper.
         ("<p>R2 0.97 on 80 samples. Verified via Exa.</p>", {}, "DOI.org (Crossref)", False),
+        ("<P>R2 0.97 on 80 samples.</P>", {}, "DOI.org (Crossref)", False),
         ("<h2>Other thoughts</h2><p>Mine</p>", {}, "", False),
     ],
 )
@@ -422,6 +430,9 @@ def test_client_only_talks_to_this_computer(monkeypatch: pytest.MonkeyPatch) -> 
         ("file:///home/me/%C3%A9t%C3%A9.pdf", False, "/home/me/été.pdf"),
         ("file://server/share/a.pdf", True, "//server/share/a.pdf"),
         ("file://///server/share/a.pdf", True, "//server/share/a.pdf"),
+        ("file://localhost/C:/a.pdf", True, "C:/a.pdf"),
+        ("file://localhost/share/a.pdf", True, "//localhost/share/a.pdf"),
+        ("file://localhost/home/a.pdf", False, "/home/a.pdf"),
     ],
 )
 def test_path_from_file_url(url: str, windows: bool, expected: str) -> None:
@@ -431,6 +442,11 @@ def test_path_from_file_url(url: str, windows: bool, expected: str) -> None:
 @pytest.mark.parametrize("url", ["", "false", "http://x/a.pdf", "file://server/a.pdf"])
 def test_path_from_file_url_rejects_other_values(url: str) -> None:
     assert path_from_file_url(url, windows=False) is None
+
+
+@pytest.mark.parametrize("url", ["file://", "file:///"])
+def test_path_from_file_url_rejects_an_empty_path(url: str) -> None:
+    assert path_from_file_url(url, windows=True) is None
 
 
 @pytest.mark.asyncio
@@ -622,6 +638,115 @@ async def test_page_errors_do_not_change_the_papers_result(
 
 
 @pytest.mark.asyncio
+async def test_an_error_keeps_the_pages_already_added(
+    linked: _MockNotebookBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = server._runtime.client
+    create, list_sources = client.create_web_source, client.list_sources
+
+    def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("list broke")
+
+    def create_then_break(*args: object, **kwargs: object) -> object:
+        source = create(*args, **kwargs)
+        # Something else changes the notebook, so the sources have to be listed again.
+        server._runtime.bump_notebook_epoch(NB)
+        monkeypatch.setattr(client, "list_sources", broken)
+        # The page is added, but the program stumbles right afterwards.
+        monkeypatch.setattr(server._runtime, "bump_notebook_epoch", broken)
+        return source
+
+    monkeypatch.setattr(client, "create_web_source", create_then_break)
+    result = await _contribute("ITEM0001", include_linked_pages=True)
+    monkeypatch.setattr(client, "list_sources", list_sources)
+    pages = result["items"][0]["linked_pages"]
+    assert [p["status"] for p in pages] == ["added", "failed", "failed", "found"]
+    assert pages[0]["source_name"] and pages[0]["error"] is None
+    assert all("list broke" in p["error"] for p in pages[1:3])
+
+
+@pytest.mark.asyncio
+async def test_other_work_can_use_the_notebook_between_pages(
+    linked: _MockNotebookBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While pages are added, another call gets its turn and adds the second page itself."""
+    lock = server._runtime.get_notebook_lock(NB)
+    acquire = server._acquire_lock_bounded
+    turns: list[str] = []
+
+    def other_call_first(wanted: object, deadline: float, context: str) -> None:
+        if len(linked.web_creates) == 1 and not turns:
+            assert not lock.locked()
+            name = f"{NB}/sources/other"
+            linked.sources[name] = {
+                "name": name,
+                "displayName": "x.org/1 — linked from jones2020",
+                "state": "ACTIVE",
+            }
+            server._runtime.bump_notebook_epoch(NB)
+            turns.append(name)
+        acquire(wanted, deadline, context)
+
+    monkeypatch.setattr(server, "_acquire_lock_bounded", other_call_first)
+    result = await _contribute("ITEM0001", include_linked_pages=True)
+    assert [*_pages(result).values()] == ["added", "already_present", "added", "found"]
+    assert result["items"][0]["linked_pages"][1]["source_name"] == turns[0]
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_fails_at_once_is_tried_once_per_call(
+    linked: _MockNotebookBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create = server._runtime.client.create_web_source
+
+    def fail_at_once(*args: object, **kwargs: object) -> object:
+        source = create(*args, **kwargs)
+        linked.sources[source.name].update(state="FAILED", error={"message": "unreachable"})
+        server._runtime.bump_notebook_epoch(NB)
+        return source.model_copy(update={"state": "PROCESSING"})
+
+    monkeypatch.setattr(server._runtime.client, "create_web_source", fail_at_once)
+    result = await _contribute(
+        "ITEM0001", "ITEM0002", include_linked_pages=True, force_reupload=True
+    )
+    assert [w["url"] for w in linked.web_creates].count("https://github.com/a/b") == 1
+    assert len(linked.web_creates) == 3
+    assert _pages(result, 1) == {"https://GitHub.com/a/b/": "failed"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("states", [("ACTIVE", "PROCESSING"), ("PROCESSING", "ACTIVE")])
+async def test_of_several_sources_for_a_page_the_ready_one_counts(
+    linked: _MockNotebookBackend, states: tuple[str, str]
+) -> None:
+    for n, state in enumerate(states):
+        name = f"{NB}/sources/{n}"
+        linked.sources[name] = {"name": name, "displayName": "github.com/a/b", "state": state}
+    result = await _contribute("ITEM0002", include_linked_pages=True)
+    assert result["items"][0]["linked_pages"][0]["state"] == "ACTIVE"
+
+
+@pytest.mark.asyncio
+async def test_checking_pages_ends_as_soon_as_all_are_settled(
+    linked: _MockNotebookBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create = server._runtime.client.create_web_source
+
+    def ready_by_the_first_check(*args: object, **kwargs: object) -> object:
+        source = create(*args, **kwargs)
+        linked.sources[source.name]["state"] = "ACTIVE"
+        return source.model_copy(update={"state": "PROCESSING"})
+
+    monkeypatch.setattr(server._runtime.client, "create_web_source", ready_by_the_first_check)
+    monkeypatch.setattr(server, "_PAGE_CHECK_S", 30.0)
+    waits: list[float] = []
+    monkeypatch.setattr(server.time, "sleep", waits.append)
+    result = await _contribute("ITEM0002", include_linked_pages=True)
+    assert result["items"][0]["linked_pages"][0]["state"] == "ACTIVE"
+    assert server._PAGE_POLL_INTERVAL_S not in waits
+
+
+@pytest.mark.asyncio
 async def test_pages_of_a_paper_that_failed_are_not_added(
     linked: _MockNotebookBackend, storage: Path
 ) -> None:
@@ -667,6 +792,58 @@ async def test_several_pdfs_need_a_choice_and_do_not_shadow_each_other(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "types", "shown"),
+    [
+        # Each file has a storage folder of its own, so names can repeat.
+        (
+            ("paper.pdf", "Paper.pdf"),
+            ("application/pdf", "application/pdf"),
+            ("paper.pdf, FILE000A", "Paper.pdf, FILE000B"),
+        ),
+        (("a.pdf", "b.pdf"), ("application/pdf", ""), ("a.pdf", "b.pdf")),
+        (("a.pdf", "b.pdf"), ("application/octet-stream", "application/pdf"), ("a.pdf", "b.pdf")),
+        (("a.txt", "b.md"), ("text/plain", "text/markdown"), ("a.txt", "b.md")),
+    ],
+)
+async def test_files_of_one_paper_never_shadow_each_other(
+    fake: FakeZotero,
+    storage: Path,
+    backend: _MockNotebookBackend,
+    names: tuple[str, str],
+    types: tuple[str, str],
+    shown: tuple[str, str],
+) -> None:
+    _paper(fake, "ITEM0001", "smith2021", "Sampling")
+    keys = ("FILE000A", "FILE000B")
+    for key, name, content_type in zip(keys, names, types, strict=True):
+        path = storage / key / name
+        path.parent.mkdir()
+        if name.endswith(".pdf"):
+            make_text_pdf(path, f"{key} " * 30)
+        else:
+            path.write_text(f"{key} " * 30, encoding="utf-8")
+        fake.add_file(key, path, "ITEM0001", contentType=content_type)
+
+    for expected in ("uploaded", "skipped_duplicate"):
+        for key in keys:
+            result = await _contribute(key, publish_csv_manifest=False)
+            assert result["items"][0]["status"] == expected
+    assert [u["displayName"] for u in backend.uploads] == [
+        f"smith2021 — Sampling [{name}]" for name in shown
+    ]
+
+
+def test_a_file_of_another_type_does_not_change_the_name(fake: FakeZotero, storage: Path) -> None:
+    _paper(fake, "ITEM0001", "smith2021", "Sampling")
+    fake.add_file("FILE000A", make_text_pdf(storage / "a.pdf"), "ITEM0001")
+    fake.add_file("FILE000B", storage / "a.html", "ITEM0001", contentType="text/html")
+    fake.add_file("FILE000C", storage / "data", "ITEM0001", contentType="")
+    with ZoteroLibrary() as library:
+        assert library.resolve("FILE000A").metadata.display_name_override is None
+
+
+@pytest.mark.asyncio
 async def test_scanned_pdf_needs_its_own_approval(
     fake: FakeZotero, storage: Path, backend: _MockNotebookBackend
 ) -> None:
@@ -679,7 +856,7 @@ async def test_scanned_pdf_needs_its_own_approval(
 
     result = await _contribute("ITEM0001", "ITEM0002", allow_scanned_keys=["ITEM0002"])
     assert [i["status"] for i in result["items"]] == ["failed", "uploaded"]
-    assert "allow_scanned_keys" in result["items"][0]["error"]
+    assert 'allow_scanned_keys=["ITEM0001"]' in result["items"][0]["error"]
 
     with pytest.raises(ToolError, match="allow_scanned_keys"):
         await _contribute("ITEM0001", allow_scanned_keys=["ITEM0009"])

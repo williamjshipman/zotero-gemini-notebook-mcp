@@ -38,6 +38,15 @@ from zotero_nb_mcp.links import find_page_links, page_key
         # Repeats, punctuation, and brackets.
         ("https://x.org/a, http://www.x.org/a/ (https://x.org/b).", None),
         ("https://en.wikipedia.org/wiki/Ore_(rock)", ["https://en.wikipedia.org/wiki/Ore_(rock)"]),
+        ("(*https://github.com/a/b*)", ["https://github.com/a/b"]),
+        ("[Page](https://x.org/Ore_(rock)/details)", ["https://x.org/Ore_(rock)/details"]),
+        ("[Page](https://x.org/Ore_(rock))", ["https://x.org/Ore_(rock)"]),
+        ("[Page](HTTPS://x.org/Ore_(rock)/details)", ["HTTPS://x.org/Ore_(rock)/details"]),
+        (
+            "A long remark about the method and its limits. Code: <https://x.org/p> and more text.",
+            ["https://x.org/p"],
+        ),
+        ("https://8.8.8.8/x", ["https://8.8.8.8/x"]),
     ],
 )
 def test_finds_page_links(note: str, expected: list[str] | None) -> None:
@@ -53,7 +62,18 @@ def test_finds_page_links(note: str, expected: list[str] | None) -> None:
         "IntelliSense.io poster presentation",
         "https://doi.org/10.1007/s10107-004-0559-y",
         "https://arxiv.org/abs/1810.06339",
+        "https://doi.org./10.1007/s10107-004-0559-y",
+        # Only this computer or its network can open these.
         "Code: http://localhost:8080/x",
+        "Code: http://localhost./x",
+        "Code: http://sub.localhost/x",
+        "Code: http://intranet.local/x",
+        "Code: http://wiki.corp.internal/x",
+        "Code: http://127.0.0.1:23119/api/users/0/items",
+        "Code: http://2130706433/x",
+        "Code: http://169.254.169.254/latest/meta-data/",
+        "Code: http://192.168.1.1/admin",
+        "Code: http://[::1]/x",
         "Code: https://user:secret@example.org/x",
         "Code: https://[bad/x",
         "Code: https://example.org/" + "x" * 400,
@@ -72,4 +92,6 @@ def test_page_key_identifies_the_same_page() -> None:
     }
     assert {page_key(value) for value in same} == {"github.com/a/B"}
     assert page_key("https://youtube.com/watch?v=aB") != page_key("https://youtube.com/watch?v=ab")
+    for mark in "?#":
+        assert page_key(f"https://Example.org{mark}id=AbC") == f"example.org{mark}id=AbC"
     assert page_key("") == ""
